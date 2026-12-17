@@ -5,7 +5,7 @@ serialized by a lock, so a transaction can never interleave with other queries.
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -171,6 +171,106 @@ class Database:
         async with self._lock:
             async with self.conn.execute(sql, tuple(params)) as cursor:
                 return list(await cursor.fetchall())
+
+    # Catalog
+
+    async def catalog_children(
+        self, guild_id: int, parent_id: int | None
+    ) -> list[aiosqlite.Row]:
+        """Entries directly under parent_id, or the categories if parent_id is None."""
+        return await self.fetchall(
+            "SELECT * FROM catalog WHERE guild_id = ? AND parent_id IS ? ORDER BY name",
+            (guild_id, parent_id),
+        )
+
+    async def catalog_find(
+        self, guild_id: int, names: Sequence[str]
+    ) -> aiosqlite.Row | None:
+        """The entry at a path such as ("Weapons", "Assault", "M4A1"), or None."""
+        row = None
+        for name in names:
+            row = await self.fetchone(
+                "SELECT * FROM catalog WHERE guild_id = ? AND parent_id IS ? AND name = ?",
+                (guild_id, row["id"] if row else None, name),
+            )
+            if row is None:
+                return None
+        return row
+
+    async def catalog_add_paths(
+        self, guild_id: int, paths: Iterable[Sequence[str]]
+    ) -> list[int]:
+        """Create every missing entry along each path, in one transaction.
+
+        Returns the number of entries created for each path (0 = already existed).
+        """
+        kinds = ("category", "subcategory", "item")
+        results: list[int] = []
+        async with self.transaction() as conn:
+            for path in paths:
+                parent_id: int | None = None
+                created = 0
+                for kind, name in zip(kinds, path):
+                    async with conn.execute(
+                        "SELECT id FROM catalog "
+                        "WHERE guild_id = ? AND parent_id IS ? AND name = ?",
+                        (guild_id, parent_id, name),
+                    ) as cursor:
+                        row = await cursor.fetchone()
+                    if row is None:
+                        async with conn.execute(
+                            "INSERT INTO catalog (guild_id, parent_id, kind, name) "
+                            "VALUES (?, ?, ?, ?)",
+                            (guild_id, parent_id, kind, name),
+                        ) as cursor:
+                            parent_id = cursor.lastrowid
+                        created += 1
+                    else:
+                        parent_id = row["id"]
+                results.append(created)
+        return results
+
+    async def catalog_rename(self, guild_id: int, entry_id: int, name: str) -> bool:
+        """Rename an entry. Raises sqlite3.IntegrityError if a sibling has that name."""
+        return bool(
+            await self.execute(
+                "UPDATE catalog SET name = ? WHERE guild_id = ? AND id = ?",
+                (name, guild_id, entry_id),
+            )
+        )
+
+    async def catalog_remove(self, guild_id: int, entry_id: int) -> bool:
+        """Delete an entry and, by cascade, everything under it."""
+        return bool(
+            await self.execute(
+                "DELETE FROM catalog WHERE guild_id = ? AND id = ?", (guild_id, entry_id)
+            )
+        )
+
+    async def catalog_descendant_count(self, entry_id: int) -> int:
+        row = await self.fetchone(
+            "WITH RECURSIVE tree(id) AS ("
+            "  SELECT id FROM catalog WHERE parent_id = ?"
+            "  UNION ALL SELECT c.id FROM catalog c JOIN tree t ON c.parent_id = t.id"
+            ") SELECT COUNT(*) FROM tree",
+            (entry_id,),
+        )
+        return row[0]
+
+    # Settings
+
+    async def get_setting(self, guild_id: int, key: str) -> str | None:
+        row = await self.fetchone(
+            "SELECT value FROM settings WHERE guild_id = ? AND key = ?", (guild_id, key)
+        )
+        return row["value"] if row else None
+
+    async def set_setting(self, guild_id: int, key: str, value: str) -> None:
+        await self.execute(
+            "INSERT INTO settings (guild_id, key, value) VALUES (?, ?, ?) "
+            "ON CONFLICT (guild_id, key) DO UPDATE SET value = excluded.value",
+            (guild_id, key, value),
+        )
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
