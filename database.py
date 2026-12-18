@@ -147,6 +147,14 @@ ACTIVE_STATUSES = ("OPEN", "IN_TICKET")
 MAX_VOUCH_COMMENT = 300
 
 
+def like_pattern(term: str) -> str:
+    """A LIKE pattern matching term anywhere, with %, _ and \\ in term taken literally.
+
+    Use with ESCAPE '\\'."""
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 @dataclass(frozen=True)
 class VouchResult:
     """What happened to a vouch attempt.
@@ -484,13 +492,14 @@ class Database:
         """Atomically accept a trade: OPEN -> IN_TICKET and create the ticket row.
 
         Of any number of simultaneous callers exactly one gets a ticket ID; the rest
-        get None. Also None if the accepter is the poster.
+        get None. Also None if the accepter is the poster, or if the listing is past its
+        expiry (it may not have been swept yet, for example right after the bot was offline).
         """
         async with self.transaction() as conn:
             async with conn.execute(
                 "UPDATE trades SET status = 'IN_TICKET' "
-                "WHERE id = ? AND status = 'OPEN' AND poster_id != ?",
-                (trade_id, accepter_id),
+                "WHERE id = ? AND status = 'OPEN' AND poster_id != ? AND expires_at > ?",
+                (trade_id, accepter_id, int(time.time())),
             ) as cursor:
                 if cursor.rowcount != 1:
                     return None
@@ -679,6 +688,283 @@ class Database:
 
     async def mark_transcript_saved(self, ticket_id: int) -> None:
         await self.execute("UPDATE tickets SET transcript_saved = 1 WHERE id = ?", (ticket_id,))
+
+    # Profiles and leaderboard. Vouches count only on COMPLETED trades, everywhere.
+
+    async def profile_stats(self, guild_id: int, user_id: int) -> dict[str, Any]:
+        """Everything /profile shows except the comments. Zeros for a user with no data."""
+        vouches = await self.fetchone(
+            "SELECT COUNT(*) AS n, AVG(v.rating) AS avg FROM vouches v "
+            "JOIN trades t ON t.id = v.trade_id AND t.status = 'COMPLETED' "
+            "WHERE v.guild_id = ? AND v.target_id = ?",
+            (guild_id, user_id),
+        )
+        tickets = await self.fetchone(
+            "SELECT COALESCE(SUM(status = 'COMPLETED'), 0) AS completed, "
+            "COALESCE(SUM(status = 'CANCELLED'), 0) AS cancelled FROM tickets "
+            "WHERE guild_id = ? AND (poster_id = ? OR accepter_id = ?)",
+            (guild_id, user_id, user_id),
+        )
+        return {
+            "vouches": vouches["n"],
+            "avg_rating": vouches["avg"],
+            "completed": tickets["completed"],
+            "cancelled": tickets["cancelled"],
+            "active_listings": await self.count_active_listings(guild_id, user_id),
+        }
+
+    async def recent_vouches(
+        self, guild_id: int, user_id: int, limit: int = 5
+    ) -> list[aiosqlite.Row]:
+        """The newest vouches a user received on completed trades."""
+        return await self.fetchall(
+            "SELECT v.voucher_id, v.rating, v.comment, v.created_at FROM vouches v "
+            "JOIN trades t ON t.id = v.trade_id AND t.status = 'COMPLETED' "
+            "WHERE v.guild_id = ? AND v.target_id = ? ORDER BY v.created_at DESC, v.id DESC LIMIT ?",
+            (guild_id, user_id, limit),
+        )
+
+    async def leaderboard(self, guild_id: int, limit: int, offset: int) -> list[aiosqlite.Row]:
+        """Members by vouches received, best first. Ties go to the higher average, then
+        the lower user ID, so the order never shuffles between pages."""
+        return await self.fetchall(
+            "SELECT v.target_id AS user_id, COUNT(*) AS vouches, AVG(v.rating) AS avg_rating "
+            "FROM vouches v JOIN trades t ON t.id = v.trade_id AND t.status = 'COMPLETED' "
+            "WHERE v.guild_id = ? GROUP BY v.target_id "
+            "ORDER BY vouches DESC, avg_rating DESC, v.target_id ASC LIMIT ? OFFSET ?",
+            (guild_id, limit, offset),
+        )
+
+    async def leaderboard_size(self, guild_id: int) -> int:
+        row = await self.fetchone(
+            "SELECT COUNT(DISTINCT v.target_id) FROM vouches v "
+            "JOIN trades t ON t.id = v.trade_id AND t.status = 'COMPLETED' WHERE v.guild_id = ?",
+            (guild_id,),
+        )
+        return row[0]
+
+    # Search and /mytrades
+
+    async def search_open_trades(
+        self, guild_id: int, term: str, limit: int, offset: int
+    ) -> tuple[list[aiosqlite.Row], int]:
+        """Open, unexpired trades offering or requesting an item whose name contains term.
+
+        Returns (one page of trades, total matches), newest first.
+        """
+        where = (
+            "t.guild_id = ? AND t.status = 'OPEN' AND t.expires_at > ? AND EXISTS ("
+            "SELECT 1 FROM trade_items i WHERE i.trade_id = t.id AND i.name LIKE ? ESCAPE '\\')"
+        )
+        params = (guild_id, int(time.time()), like_pattern(term))
+        total = (await self.fetchone(f"SELECT COUNT(*) FROM trades t WHERE {where}", params))[0]
+        rows = await self.fetchall(
+            f"SELECT t.* FROM trades t WHERE {where} "
+            "ORDER BY t.created_at DESC, t.id DESC LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        )
+        return rows, total
+
+    async def user_trades(
+        self, guild_id: int, user_id: int, limit: int, offset: int
+    ) -> tuple[list[aiosqlite.Row], int]:
+        """A user's trades: ones they posted and ones they accepted (still active or
+        completed). Deleted listings are left out. Live trades first, then newest.
+        Returns (one page, total)."""
+        where = (
+            "t.guild_id = ? AND t.status != 'DELETED' AND (t.poster_id = ? OR EXISTS ("
+            "SELECT 1 FROM tickets k WHERE k.trade_id = t.id AND k.accepter_id = ? "
+            "AND k.status IN ('ACTIVE', 'COMPLETED')))"
+        )
+        params = (guild_id, user_id, user_id)
+        total = (await self.fetchone(f"SELECT COUNT(*) FROM trades t WHERE {where}", params))[0]
+        rows = await self.fetchall(
+            f"SELECT t.* FROM trades t WHERE {where} "
+            "ORDER BY (t.status IN ('OPEN', 'IN_TICKET')) DESC, t.created_at DESC, t.id DESC "
+            "LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        )
+        return rows, total
+
+    async def items_for_trades(self, trade_ids: Sequence[int]) -> dict[int, list[aiosqlite.Row]]:
+        if not trade_ids:
+            return {}
+        marks = ",".join("?" * len(trade_ids))
+        rows = await self.fetchall(
+            f"SELECT * FROM trade_items WHERE trade_id IN ({marks}) ORDER BY side, position",
+            tuple(trade_ids),
+        )
+        grouped: dict[int, list[aiosqlite.Row]] = {trade_id: [] for trade_id in trade_ids}
+        for row in rows:
+            grouped[row["trade_id"]].append(row)
+        return grouped
+
+    async def item_name_suggestions(
+        self, guild_id: int, current: str, limit: int = 25
+    ) -> list[str]:
+        """Catalog items and items in open trades whose name contains current."""
+        rows = await self.fetchall(
+            "SELECT name FROM ("
+            "  SELECT name FROM catalog WHERE guild_id = ? AND kind = 'item'"
+            "  UNION"
+            "  SELECT i.name FROM trade_items i JOIN trades t ON t.id = i.trade_id "
+            "  WHERE t.guild_id = ? AND t.status = 'OPEN'"
+            ") WHERE name LIKE ? ESCAPE '\\' ORDER BY name LIMIT ?",
+            (guild_id, guild_id, like_pattern(current), limit),
+        )
+        return [row["name"] for row in rows]
+
+    # Wishlists
+
+    async def wishlist_add(self, guild_id: int, user_id: int, name: str, max_items: int) -> str:
+        """'added', 'exists' or 'full'. The count and the insert are one transaction."""
+        async with self.transaction() as conn:
+            async with conn.execute(
+                "SELECT 1 FROM wishlists WHERE guild_id = ? AND user_id = ? AND item_name = ?",
+                (guild_id, user_id, name),
+            ) as cursor:
+                if await cursor.fetchone():
+                    return "exists"
+            async with conn.execute(
+                "SELECT COUNT(*) FROM wishlists WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            ) as cursor:
+                if (await cursor.fetchone())[0] >= max_items:
+                    return "full"
+            await conn.execute(
+                "INSERT INTO wishlists (guild_id, user_id, item_name) VALUES (?, ?, ?)",
+                (guild_id, user_id, name),
+            )
+        return "added"
+
+    async def wishlist_remove(self, guild_id: int, user_id: int, name: str) -> bool:
+        return bool(
+            await self.execute(
+                "DELETE FROM wishlists WHERE guild_id = ? AND user_id = ? AND item_name = ?",
+                (guild_id, user_id, name),
+            )
+        )
+
+    async def wishlist_list(self, guild_id: int, user_id: int) -> list[aiosqlite.Row]:
+        return await self.fetchall(
+            "SELECT * FROM wishlists WHERE guild_id = ? AND user_id = ? ORDER BY item_name",
+            (guild_id, user_id),
+        )
+
+    async def wishlist_suggestions(
+        self, guild_id: int, user_id: int, current: str, limit: int = 25
+    ) -> list[str]:
+        rows = await self.fetchall(
+            "SELECT item_name FROM wishlists WHERE guild_id = ? AND user_id = ? "
+            "AND item_name LIKE ? ESCAPE '\\' ORDER BY item_name LIMIT ?",
+            (guild_id, user_id, like_pattern(current), limit),
+        )
+        return [row["item_name"] for row in rows]
+
+    async def wishlist_matches(self, trade_id: int) -> list[aiosqlite.Row]:
+        """(user_id, name) for every wishlisted item the trade offers. Never the poster
+        and never someone who is banned from trading."""
+        return await self.fetchall(
+            "SELECT w.user_id, i.name FROM trade_items i "
+            "JOIN trades t ON t.id = i.trade_id "
+            "JOIN wishlists w ON w.guild_id = t.guild_id AND w.item_name = i.name "
+            "WHERE i.trade_id = ? AND i.side = 'OFFER' AND w.user_id != t.poster_id "
+            "AND NOT EXISTS (SELECT 1 FROM bans b WHERE b.guild_id = t.guild_id "
+            "AND b.user_id = w.user_id) "
+            "ORDER BY w.user_id, i.position",
+            (trade_id,),
+        )
+
+    # Bans
+
+    async def ban_user(self, guild_id: int, user_id: int, banned_by: int, reason: str) -> bool:
+        """False if they were already banned (the original ban is kept)."""
+        return (
+            await self.execute(
+                "INSERT INTO bans (guild_id, user_id, banned_by, reason) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (guild_id, user_id) DO NOTHING",
+                (guild_id, user_id, banned_by, reason),
+            )
+            == 1
+        )
+
+    async def unban_user(self, guild_id: int, user_id: int) -> bool:
+        return bool(
+            await self.execute(
+                "DELETE FROM bans WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+            )
+        )
+
+    # Expiry and stats
+
+    async def expire_due_trades(self, now: int | None = None) -> list[int]:
+        """OPEN -> EXPIRED for every open trade past its expiry. Returns their IDs.
+
+        Trades in a ticket are left alone. Each change is conditional on the trade still
+        being OPEN, so it can't undo an accept that got in first.
+        """
+        now = int(time.time()) if now is None else now
+        expired: list[int] = []
+        async with self.transaction() as conn:
+            async with conn.execute(
+                "SELECT id FROM trades WHERE status = 'OPEN' AND expires_at <= ? ORDER BY id",
+                (now,),
+            ) as cursor:
+                due = [row["id"] for row in await cursor.fetchall()]
+            for trade_id in due:
+                async with conn.execute(
+                    "UPDATE trades SET status = 'EXPIRED' WHERE id = ? AND status = 'OPEN'",
+                    (trade_id,),
+                ) as cursor:
+                    if cursor.rowcount == 1:
+                        expired.append(trade_id)
+        return expired
+
+    async def server_stats(self, guild_id: int) -> dict[str, Any]:
+        by_status = {
+            row["status"]: row["n"]
+            for row in await self.fetchall(
+                "SELECT status, COUNT(*) AS n FROM trades WHERE guild_id = ? GROUP BY status",
+                (guild_id,),
+            )
+        }
+        week_ago = int(time.time()) - 7 * 24 * 3600
+        recent = await self.fetchone(
+            "SELECT COUNT(*) FROM trades WHERE guild_id = ? AND status = 'COMPLETED' "
+            "AND completed_at >= ?",
+            (guild_id, week_ago),
+        )
+        vouches = await self.fetchone(
+            "SELECT COUNT(*) AS n, AVG(v.rating) AS avg FROM vouches v "
+            "JOIN trades t ON t.id = v.trade_id AND t.status = 'COMPLETED' WHERE v.guild_id = ?",
+            (guild_id,),
+        )
+        tickets = await self.fetchone(
+            "SELECT COALESCE(SUM(status = 'COMPLETED'), 0) AS completed, "
+            "COALESCE(SUM(status = 'CANCELLED'), 0) AS cancelled FROM tickets WHERE guild_id = ?",
+            (guild_id,),
+        )
+        traders = await self.fetchone(
+            "SELECT COUNT(*) FROM ("
+            "  SELECT poster_id AS user_id FROM tickets WHERE guild_id = ? AND status = 'COMPLETED'"
+            "  UNION"
+            "  SELECT accepter_id FROM tickets WHERE guild_id = ? AND status = 'COMPLETED')",
+            (guild_id, guild_id),
+        )
+        return {
+            "posted": sum(by_status.values()),
+            "open": by_status.get("OPEN", 0),
+            "in_ticket": by_status.get("IN_TICKET", 0),
+            "completed": by_status.get("COMPLETED", 0),
+            "deleted": by_status.get("DELETED", 0),
+            "expired": by_status.get("EXPIRED", 0),
+            "completed_this_week": recent[0],
+            "vouches": vouches["n"],
+            "avg_rating": vouches["avg"],
+            "tickets_completed": tickets["completed"],
+            "tickets_cancelled": tickets["cancelled"],
+            "traders": traders[0],
+        }
 
     @staticmethod
     async def _active_ticket(
