@@ -868,6 +868,15 @@ class Trades(commands.Cog):
         self.bot.dispatch("trade_posted", trade_id)
         return True, message.jump_url
 
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member) -> None:
+        """A poster who leaves takes their open listings with them."""
+        if member.guild.id != self.bot.config.guild_id:
+            return
+        for trade in await self.db.open_trades_by_poster(member.guild.id, member.id):
+            if await self.db.transition_trade(trade["id"], "OPEN", "DELETED"):
+                await self.remove_post(trade["id"])
+
     # -- Create Trade
 
     async def posting_problem(self, guild_id: int, user_id: int) -> str | None:

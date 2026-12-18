@@ -1,12 +1,673 @@
-"""Trade tickets, vouching and completion."""
+"""Trade tickets: accepting, private channels, cancelling, closing and calling staff.
 
+Vouching and completion arrive in Stage 5. Contract for that stage:
+- Tickets.end_cancelled(ticket_id, reopen=..., notice=...) cancels an active ticket.
+- Tickets.update_ticket_message(ticket_id) re-renders the ticket's first message.
+- Tickets.save_transcript(ticket, channel) uploads a transcript to the log channel.
+- Ticket buttons carry both IDs: bread:ticket:<action>:<trade_id>:<ticket_id>. The
+  ticket ID stops a button in an old, cancelled ticket from touching a newer one.
+"""
+
+import asyncio
+import io
+import logging
+import re
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
+
+import discord
 from discord.ext import commands
+
+from cogs.admin import is_staff_or_admin
+from cogs.trades import in_guild, report_error, tell
+
+log = logging.getLogger("bread.tickets")
+
+CALL_STAFF_COOLDOWN_SECONDS = 300
+CLOSE_DELAY_SECONDS = 5
+MAX_TRANSCRIPT_MESSAGES = 10_000
+MAX_TRANSCRIPT_BYTES = 7_500_000
+
+TICKET_BUTTONS = {
+    "vouch": ("Vouch", "⭐", discord.ButtonStyle.success),
+    "cancel": ("Cancel Trade", "✖️", discord.ButtonStyle.danger),
+    "staff": ("Call Staff", "🛎️", discord.ButtonStyle.secondary),
+    "close": ("Close Ticket", "🔒", discord.ButtonStyle.secondary),
+}
+
+
+# ---------------------------------------------------------------- buttons
+
+
+class TicketButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"bread:ticket:(?P<action>vouch|cancel|staff|close):(?P<trade>[0-9]+):(?P<ticket>[0-9]+)",
+):
+    def __init__(
+        self, action: str, trade_id: int, ticket_id: int, *, disabled: bool = False
+    ) -> None:
+        label, emoji, style = TICKET_BUTTONS[action]
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                emoji=emoji,
+                style=style,
+                disabled=disabled,
+                custom_id=f"bread:ticket:{action}:{trade_id}:{ticket_id}",
+            )
+        )
+        self.action = action
+        self.trade_id = trade_id
+        self.ticket_id = ticket_id
+
+    @classmethod
+    async def from_custom_id(
+        cls, interaction: discord.Interaction, item: discord.ui.Button, match: re.Match, /
+    ) -> "TicketButton":
+        return cls(match["action"], int(match["trade"]), int(match["ticket"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.client.get_cog("Tickets").handle_button(
+            interaction, self.action, self.trade_id, self.ticket_id
+        )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await report_error(interaction, error)
+
+
+class ConfirmView(discord.ui.View):
+    """Ephemeral yes/no prompt for the person who pressed a ticket button."""
+
+    def __init__(
+        self,
+        user_id: int,
+        action: Callable[[discord.Interaction], Awaitable[None]],
+        *,
+        yes: str = "Yes",
+    ) -> None:
+        super().__init__(timeout=60)
+        self.user_id = user_id
+        self.action = action
+        self.confirm.label = yes
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.user_id and in_guild(interaction):
+            return True
+        await tell(interaction, "This prompt isn't yours.")
+        return False
+
+    async def on_error(
+        self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
+    ) -> None:
+        await report_error(interaction, error)
+
+    @discord.ui.button(label="Yes", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        self.stop()
+        await self.action(interaction)
+
+    @discord.ui.button(label="No", style=discord.ButtonStyle.secondary)
+    async def decline(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        self.stop()
+        await interaction.response.edit_message(content="Okay, nothing changed.", view=None)
+
+
+# ---------------------------------------------------------------- cog
 
 
 class Tickets(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self.db = bot.db
+        self._reconciled = False
+
+    # -- helpers
+
+    @property
+    def trades(self):
+        return self.bot.get_cog("Trades")
+
+    def ticket_view(self, ticket) -> discord.ui.View:
+        ended = ticket["status"] != "ACTIVE"
+        view = discord.ui.View(timeout=None)
+        for action in TICKET_BUTTONS:
+            view.add_item(
+                TicketButton(
+                    action,
+                    ticket["trade_id"],
+                    ticket["id"],
+                    disabled=ended and action in ("vouch", "cancel"),
+                )
+            )
+        return view
+
+    async def ticket_embed(self, ticket) -> discord.Embed:
+        trade = await self.db.get_trade(ticket["trade_id"])
+        items = await self.db.get_trade_items(ticket["trade_id"])
+        embed = await self.trades.trade_embed(trade, items)
+        embed.set_footer(text=f"Ticket: {ticket['status'].title()}")
+        return embed
+
+    async def find_member(self, guild: discord.Guild, user_id: int) -> discord.Member | None:
+        """The member, or None if they've left. Other Discord errors propagate."""
+        member = guild.get_member(user_id)
+        if member is not None:
+            return member
+        try:
+            return await guild.fetch_member(user_id)
+        except discord.NotFound:
+            return None
+
+    def ticket_channel(self, ticket) -> discord.TextChannel | None:
+        if not ticket["channel_id"]:
+            return None
+        channel = self.bot.get_channel(ticket["channel_id"])
+        return channel if isinstance(channel, discord.TextChannel) else None
+
+    async def notify(self, ticket, text: str) -> None:
+        """Post a notice in the ticket channel, pinging only the two traders."""
+        channel = self.ticket_channel(ticket)
+        if channel is None:
+            return
+        mentions = discord.AllowedMentions(
+            users=[discord.Object(id=ticket["poster_id"]), discord.Object(id=ticket["accepter_id"])],
+            roles=False,
+            everyone=False,
+        )
+        try:
+            await channel.send(text, allowed_mentions=mentions)
+        except discord.HTTPException:
+            log.warning("Could not post notice in ticket %s", ticket["id"], exc_info=True)
+
+    async def log_event(self, text: str) -> None:
+        channel = self.bot.get_channel(self.bot.config.log_channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            log.warning("LOG_CHANNEL_ID is not a text channel I can see: %s", text)
+            return
+        try:
+            await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            log.warning("Could not write to the log channel", exc_info=True)
+
+    async def update_ticket_message(self, ticket_id: int) -> None:
+        """Re-render the ticket's first message (embed and buttons) from the database."""
+        ticket = await self.db.get_ticket(ticket_id)
+        channel = self.ticket_channel(ticket) if ticket else None
+        if channel is None or not ticket["message_id"]:
+            return
+        view = self.ticket_view(ticket)
+        try:
+            await channel.get_partial_message(ticket["message_id"]).edit(
+                embed=await self.ticket_embed(ticket), view=view
+            )
+        except discord.HTTPException:
+            log.warning("Could not update ticket message %s", ticket_id, exc_info=True)
+        finally:
+            view.stop()
+
+    async def end_cancelled(self, ticket_id: int, *, reopen: bool, notice: str) -> bool:
+        """Cancel an active ticket. Returns False if someone else already ended it."""
+        ticket = await self.db.get_ticket(ticket_id)
+        if ticket is None or not await self.db.cancel_ticket(ticket_id, reopen=reopen):
+            return False
+        if reopen:
+            await self.trades.refresh_post(ticket["trade_id"])
+        else:
+            await self.trades.remove_post(ticket["trade_id"])
+        ticket = await self.db.get_ticket(ticket_id)
+        await self.update_ticket_message(ticket_id)
+        await self.notify(ticket, notice)
+        outcome = "the listing is open again" if reopen else "the listing was removed"
+        await self.log_event(f"Trade #{ticket['trade_id']} (ticket {ticket_id}) was cancelled; {outcome}.")
+        return True
+
+    async def save_transcript(self, ticket, channel: discord.TextChannel) -> bool:
+        """Upload a text transcript of the channel to the log channel. True on success."""
+        log_channel = self.bot.get_channel(self.bot.config.log_channel_id)
+        if not isinstance(log_channel, discord.TextChannel):
+            log.error("Can't save transcript: LOG_CHANNEL_ID is not a text channel I can see")
+            return False
+        lines = [
+            f"Trade #{ticket['trade_id']} · ticket {ticket['id']} · status {ticket['status']}",
+            f"Poster: {ticket['poster_id']}  Accepter: {ticket['accepter_id']}",
+            "-" * 60,
+        ]
+        try:
+            async for message in channel.history(limit=MAX_TRANSCRIPT_MESSAGES, oldest_first=True):
+                stamp = message.created_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                author = " ".join(str(message.author).split())
+                content = (message.content or "").replace("\n", "\n    ")
+                lines.append(f"[{stamp} UTC] {author} ({message.author.id}): {content}")
+                lines.extend(f"    [attachment] {a.url}" for a in message.attachments)
+                lines.extend(
+                    f"    [embed] {e.title or e.description or 'embed'}"[:300] for e in message.embeds
+                )
+            data = "\n".join(lines).encode("utf-8", errors="replace")
+            if len(data) > MAX_TRANSCRIPT_BYTES:
+                data = data[:MAX_TRANSCRIPT_BYTES] + b"\n[transcript truncated]"
+            await log_channel.send(
+                f"📄 Transcript for trade #{ticket['trade_id']} ({ticket['status'].lower()}).",
+                file=discord.File(
+                    io.BytesIO(data), filename=f"trade-{ticket['trade_id']}-ticket-{ticket['id']}.txt"
+                ),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            log.error("Could not save transcript for ticket %s", ticket["id"], exc_info=True)
+            return False
+        return True
+
+    # -- accepting
+
+    async def start_ticket(self, interaction: discord.Interaction, trade) -> None:
+        """Called by the Accept button (cogs/trades.py) after its own checks."""
+        guild = interaction.guild
+        config = self.bot.config
+        accepter = interaction.user
+        await interaction.response.defer(ephemeral=True)
+
+        category = guild.get_channel(config.ticket_category_id)
+        staff_role = guild.get_role(config.staff_role_id)
+        if not isinstance(category, discord.CategoryChannel) or staff_role is None:
+            log.error("TICKET_CATEGORY_ID or STAFF_ROLE_ID doesn't match anything in the server")
+            await interaction.followup.send(
+                "Tickets aren't set up correctly. Please tell staff.", ephemeral=True
+            )
+            return
+        perms = category.permissions_for(guild.me)
+        if not (perms.view_channel and perms.manage_channels and perms.manage_roles):
+            log.error("I need View Channel, Manage Channels and Manage Roles in the ticket category")
+            await interaction.followup.send(
+                "I can't create tickets right now. Please tell staff.", ephemeral=True
+            )
+            return
+
+        poster = await self.find_member(guild, trade["poster_id"])
+        if poster is None:
+            if await self.db.transition_trade(trade["id"], "OPEN", "DELETED"):
+                await self.trades.remove_post(trade["id"])
+            await interaction.followup.send(
+                "The person who posted this trade has left the server, so it was removed.",
+                ephemeral=True,
+            )
+            return
+
+        # The atomic step: of any number of simultaneous accepts, exactly one gets an ID.
+        ticket_id = await self.db.open_ticket(trade["id"], accepter.id)
+        if ticket_id is None:
+            await interaction.followup.send(
+                "Sorry, someone else just accepted this trade.", ephemeral=True
+            )
+            return
+
+        trader_access = discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            read_message_history=True,
+            attach_files=True,
+            embed_links=True,
+        )
+        overwrites = {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            poster: trader_access,
+            accepter: trader_access,
+            staff_role: trader_access,
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                attach_files=True,
+                embed_links=True,
+                manage_channels=True,
+            ),
+        }
+        channel = None
+        try:
+            channel = await guild.create_text_channel(
+                name=f"trade-{trade['id']}",
+                category=category,
+                overwrites=overwrites,
+                topic=f"Trade #{trade['id']} between two traders. Vouch after the exchange.",
+                reason=f"Trade #{trade['id']} accepted by {accepter}",
+            )
+            await self.db.set_ticket_channel(ticket_id, channel.id)
+            ticket = await self.db.get_ticket(ticket_id)
+            view = self.ticket_view(ticket)
+            try:
+                message = await channel.send(
+                    content=(
+                        f"🍞 **Trade accepted!** {poster.mention} and {accepter.mention}, "
+                        "you're connected.\nAgree on the details here, make the exchange, then each "
+                        "press **Vouch** to rate the other trader. Need help? Press **Call Staff**. "
+                        "If the trade falls through, you can both press **Cancel Trade**."
+                    ),
+                    embed=await self.ticket_embed(ticket),
+                    view=view,
+                    allowed_mentions=discord.AllowedMentions(
+                        users=[poster, accepter], roles=False, everyone=False
+                    ),
+                )
+            finally:
+                view.stop()
+            await self.db.set_ticket_message(ticket_id, message.id)
+        except Exception:
+            log.exception("Could not open ticket for trade %s; reopening the trade", trade["id"])
+            # Put the trade back so someone else can take it.
+            await self.db.cancel_ticket(ticket_id, reopen=True)
+            if channel is not None:
+                try:
+                    await channel.delete(reason="Ticket setup failed")
+                except discord.HTTPException:
+                    log.warning("Could not delete half-made ticket channel", exc_info=True)
+            await interaction.followup.send(
+                "I couldn't create the ticket. The trade is still open, please try again.",
+                ephemeral=True,
+            )
+            return
+
+        await self.trades.refresh_post(trade["id"])
+        await interaction.followup.send(f"✅ Ticket created: {channel.mention}", ephemeral=True)
+
+    # -- ticket buttons
+
+    async def handle_button(
+        self, interaction: discord.Interaction, action: str, trade_id: int, ticket_id: int
+    ) -> None:
+        if not in_guild(interaction):
+            await tell(interaction, "You can only use tickets inside the server.")
+            return
+        ticket = await self.db.get_ticket(ticket_id)
+        if (
+            ticket is None
+            or ticket["trade_id"] != trade_id
+            or ticket["guild_id"] != interaction.guild_id
+            or interaction.channel_id != ticket["channel_id"]
+        ):
+            await tell(interaction, "This ticket isn't valid any more.")
+            return
+        trader = interaction.user.id in (ticket["poster_id"], ticket["accepter_id"])
+        staff = is_staff_or_admin(interaction)
+        if not (trader or staff):
+            await tell(interaction, "Only the two traders and staff can use these buttons.")
+            return
+
+        if action == "vouch":
+            await self.on_vouch(interaction, ticket, trader)
+        elif action == "cancel":
+            await self.on_cancel(interaction, ticket, trader)
+        elif action == "staff":
+            await self.on_call_staff(interaction, ticket)
+        elif action == "close":
+            await self.on_close(interaction, ticket, trader, staff)
+
+    async def on_vouch(self, interaction: discord.Interaction, ticket, trader: bool) -> None:
+        if not trader:
+            await tell(interaction, "Only the two traders can vouch.")
+        elif ticket["status"] != "ACTIVE":
+            await tell(interaction, "This trade is already finished.")
+        else:
+            await tell(interaction, "Vouching isn't switched on yet. Check back soon!")
+
+    async def on_call_staff(self, interaction: discord.Interaction, ticket) -> None:
+        wait = await self.db.acquire_cooldown(
+            ticket["guild_id"], 0, f"callstaff:{ticket['id']}", CALL_STAFF_COOLDOWN_SECONDS
+        )
+        if wait:
+            await tell(
+                interaction, f"Staff were already called. You can call again in {wait // 60 + 1} min."
+            )
+            return
+        role_id = self.bot.config.staff_role_id
+        await interaction.response.send_message(
+            f"🛎️ <@&{role_id}>, {interaction.user.mention} needs help in this ticket.",
+            allowed_mentions=discord.AllowedMentions(
+                roles=[discord.Object(id=role_id)], users=False, everyone=False
+            ),
+        )
+
+    async def on_cancel(self, interaction: discord.Interaction, ticket, trader: bool) -> None:
+        if ticket["status"] != "ACTIVE":
+            await tell(interaction, f"This trade is already {ticket['status'].lower()}.")
+            return
+        ticket_id = ticket["id"]
+        if trader:
+            is_poster = interaction.user.id == ticket["poster_id"]
+            if ticket["poster_cancel_confirmed" if is_poster else "accepter_cancel_confirmed"]:
+                other = ticket["accepter_id"] if is_poster else ticket["poster_id"]
+                await tell(
+                    interaction, f"You already asked to cancel. Waiting for <@{other}> to agree."
+                )
+                return
+            prompt = "Cancel this trade? The other trader has to agree too, then the listing reopens."
+
+            async def action(i: discord.Interaction) -> None:
+                await self._trader_cancel(i, ticket_id)
+
+        else:
+            prompt = "Cancel this trade as staff? The listing will reopen."
+
+            async def action(i: discord.Interaction) -> None:
+                await i.response.edit_message(content="Cancelling…", view=None)
+                done = await self.end_cancelled(
+                    ticket_id,
+                    reopen=True,
+                    notice=f"Staff ({i.user.mention}) cancelled this trade. The listing is open again.",
+                )
+                await i.edit_original_response(
+                    content="Trade cancelled." if done else "This ticket was already ended."
+                )
+
+        await interaction.response.send_message(
+            prompt, view=ConfirmView(interaction.user.id, action, yes="Yes, cancel"), ephemeral=True
+        )
+
+    async def _trader_cancel(self, interaction: discord.Interaction, ticket_id: int) -> None:
+        await interaction.response.edit_message(content="Working…", view=None)
+        ticket = await self.db.confirm_cancel(ticket_id, interaction.user.id)
+        if ticket is None:
+            await interaction.edit_original_response(content="This ticket was already ended.")
+            return
+        if ticket["poster_cancel_confirmed"] and ticket["accepter_cancel_confirmed"]:
+            done = await self.end_cancelled(
+                ticket_id,
+                reopen=True,
+                notice="Both traders agreed, so this trade was cancelled. The listing is open again.",
+            )
+            await interaction.edit_original_response(
+                content="Trade cancelled." if done else "This ticket was already ended."
+            )
+            return
+        other = (
+            ticket["accepter_id"] if interaction.user.id == ticket["poster_id"] else ticket["poster_id"]
+        )
+        await interaction.edit_original_response(content="Done. Waiting for the other trader to agree.")
+        await self.notify(
+            ticket,
+            f"{interaction.user.mention} wants to cancel this trade. "
+            f"<@{other}>, press **Cancel Trade** if you agree.",
+        )
+
+    async def on_close(
+        self, interaction: discord.Interaction, ticket, trader: bool, staff: bool
+    ) -> None:
+        ticket_id = ticket["id"]
+        if ticket["closed_at"]:
+            await tell(interaction, "This ticket is already closed.")
+            return
+        if ticket["status"] == "ACTIVE":
+            if not staff or trader:
+                await tell(
+                    interaction,
+                    "Only staff can close a ticket that's still active. "
+                    "Finish the trade, or both traders can cancel it.",
+                )
+                return
+            prompt = (
+                "Close this ticket? The trade isn't finished, so closing **cancels it and reopens "
+                "the listing**. The channel will be deleted."
+            )
+        else:
+            prompt = "Close this ticket? The channel will be deleted."
+
+        async def action(i: discord.Interaction) -> None:
+            await self._close(i, ticket_id)
+
+        await interaction.response.send_message(
+            prompt, view=ConfirmView(interaction.user.id, action, yes="Yes, close"), ephemeral=True
+        )
+
+    async def _close(self, interaction: discord.Interaction, ticket_id: int) -> None:
+        await interaction.response.edit_message(content="Closing…", view=None)
+        ticket = await self.db.get_ticket(ticket_id)
+        if ticket is None or ticket["closed_at"]:
+            await interaction.edit_original_response(content="This ticket is already closed.")
+            return
+        if ticket["status"] == "ACTIVE":
+            await self.end_cancelled(
+                ticket_id,
+                reopen=True,
+                notice=f"Staff ({interaction.user.mention}) closed this ticket, so the trade was "
+                "cancelled and the listing is open again.",
+            )
+            ticket = await self.db.get_ticket(ticket_id)
+        channel = self.ticket_channel(ticket)
+        # Completed trades get their transcript at completion time (Stage 5).
+        if channel is not None and ticket["status"] != "COMPLETED":
+            if not await self.save_transcript(ticket, channel):
+                await interaction.edit_original_response(
+                    content="I couldn't save the transcript to the log channel, so I left the "
+                    "ticket open. Ask staff to check my permissions there."
+                )
+                return
+        if not await self.db.mark_ticket_closed(ticket_id):
+            await interaction.edit_original_response(content="This ticket is already closed.")
+            return
+        if channel is None:
+            await interaction.edit_original_response(content="Ticket closed.")
+            return
+        await self.notify(ticket, f"🔒 Closing this ticket in {CLOSE_DELAY_SECONDS} seconds.")
+        await interaction.edit_original_response(content="Ticket closed.")
+        await asyncio.sleep(CLOSE_DELAY_SECONDS)
+        try:
+            await channel.delete(reason=f"Ticket closed by {interaction.user}")
+        except discord.HTTPException:
+            log.error("Could not delete ticket channel %s", channel.id, exc_info=True)
+            await self.log_event(
+                f"I couldn't delete the channel for trade #{ticket['trade_id']}. Please delete it by hand."
+            )
+        await self.log_event(
+            f"Ticket {ticket_id} for trade #{ticket['trade_id']} was closed by <@{interaction.user.id}>."
+        )
+
+    # -- leavers, deleted channels, offline changes
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member) -> None:
+        if member.guild.id != self.bot.config.guild_id:
+            return
+        for ticket in await self.db.active_tickets_for_user(member.guild.id, member.id):
+            await self._trader_left(ticket, member.id)
+
+    async def _trader_left(self, ticket, user_id: int) -> None:
+        if user_id == ticket["poster_id"]:
+            await self.end_cancelled(
+                ticket["id"],
+                reopen=False,
+                notice=f"<@{user_id}> left the server, so this trade was cancelled and the listing removed.",
+            )
+        else:
+            await self.end_cancelled(
+                ticket["id"],
+                reopen=True,
+                notice=f"<@{user_id}> left the server, so this trade was cancelled "
+                "and the listing is open again.",
+            )
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
+        if channel.guild.id != self.bot.config.guild_id:
+            return
+        ticket = await self.db.get_ticket_by_channel(channel.id)
+        if ticket is None or ticket["closed_at"]:
+            return  # not a ticket, or a channel the bot itself closed
+        await self._channel_gone(ticket)
+
+    async def _channel_gone(self, ticket) -> None:
+        if ticket["status"] == "ACTIVE":
+            await self.end_cancelled(
+                ticket["id"],
+                reopen=True,
+                notice="The ticket channel was deleted, so the trade was cancelled.",
+            )
+            await self.log_event(
+                f"The channel for trade #{ticket['trade_id']} was deleted by hand. "
+                "The trade was cancelled and its listing reopened."
+            )
+        await self.db.mark_ticket_closed(ticket["id"])
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        if self._reconciled:
+            return
+        self._reconciled = True
+        try:
+            await self.reconcile()
+        except Exception:
+            log.exception("Startup reconciliation failed")
+
+    async def reconcile(self) -> None:
+        """Repair anything that changed while the bot was offline or crashed mid-accept."""
+        guild = self.bot.get_guild(self.bot.config.guild_id)
+        if guild is None:
+            log.error("Can't reconcile tickets: the bot isn't in guild %s", self.bot.config.guild_id)
+            return
+        fixed = 0
+        for ticket in await self.db.unclosed_tickets(guild.id):
+            try:
+                fixed += await self._reconcile_ticket(guild, ticket)
+            except discord.HTTPException:
+                log.warning("Could not check ticket %s; leaving it alone", ticket["id"], exc_info=True)
+        for trade in await self.db.stranded_trades(guild.id):
+            if await self.db.transition_trade(trade["id"], "IN_TICKET", "OPEN"):
+                await self.trades.refresh_post(trade["id"])
+                fixed += 1
+                log.warning("Trade %s was stuck in a ticket with no ticket; reopened", trade["id"])
+        log.info("Ticket check finished; repaired %d thing(s)", fixed)
+
+    async def _channel_status(self, channel_id: int) -> bool | None:
+        """True if the channel exists, False if it's gone, None if we can't tell."""
+        if self.bot.get_channel(channel_id) is not None:
+            return True
+        try:
+            await self.bot.fetch_channel(channel_id)
+            return True
+        except discord.NotFound:
+            return False
+        except discord.HTTPException:
+            return None
+
+    async def _reconcile_ticket(self, guild: discord.Guild, ticket) -> int:
+        if not ticket["channel_id"]:
+            # Crashed between accepting and creating the channel.
+            if ticket["status"] == "ACTIVE":
+                await self.end_cancelled(ticket["id"], reopen=True, notice="")
+            await self.db.mark_ticket_closed(ticket["id"])
+            return 1
+        exists = await self._channel_status(ticket["channel_id"])
+        if exists is None:
+            return 0
+        if not exists:
+            await self._channel_gone(ticket)
+            return 1
+        if ticket["status"] != "ACTIVE":
+            return 0
+        for user_id in (ticket["poster_id"], ticket["accepter_id"]):
+            if await self.find_member(guild, user_id) is None:
+                await self._trader_left(ticket, user_id)
+                return 1
+        return 0
 
 
 async def setup(bot: commands.Bot) -> None:
+    bot.add_dynamic_items(TicketButton)
     await bot.add_cog(Tickets(bot))

@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS tickets (
     trade_id                  INTEGER NOT NULL REFERENCES trades(id) ON DELETE CASCADE,
     guild_id                  INTEGER NOT NULL,
     channel_id                INTEGER UNIQUE,
+    message_id                INTEGER,
     poster_id                 INTEGER NOT NULL,
     accepter_id               INTEGER NOT NULL CHECK (accepter_id != poster_id),
     status                    TEXT    NOT NULL DEFAULT 'ACTIVE'
@@ -161,9 +162,17 @@ class Database:
             await self._conn.execute("PRAGMA foreign_keys = ON")
             await self._conn.execute("PRAGMA busy_timeout = 5000")
             await self._conn.executescript(SCHEMA)
+            await self._migrate()
         except BaseException:
             await self.close()
             raise
+
+    async def _migrate(self) -> None:
+        """Bring databases created by earlier stages up to date."""
+        async with self.conn.execute("PRAGMA table_info(tickets)") as cursor:
+            columns = {row["name"] for row in await cursor.fetchall()}
+        if "message_id" not in columns:
+            await self.conn.execute("ALTER TABLE tickets ADD COLUMN message_id INTEGER")
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -423,6 +432,136 @@ class Database:
             sql += " AND poster_id = ?"
             params.append(poster_id)
         return await self.execute(sql, params) == 1
+
+    async def open_trades_by_poster(self, guild_id: int, user_id: int) -> list[aiosqlite.Row]:
+        return await self.fetchall(
+            "SELECT * FROM trades WHERE guild_id = ? AND poster_id = ? AND status = 'OPEN'",
+            (guild_id, user_id),
+        )
+
+    async def stranded_trades(self, guild_id: int) -> list[aiosqlite.Row]:
+        """Trades marked IN_TICKET that have no active ticket (e.g. a crash mid-accept)."""
+        return await self.fetchall(
+            "SELECT * FROM trades t WHERE t.guild_id = ? AND t.status = 'IN_TICKET' "
+            "AND NOT EXISTS (SELECT 1 FROM tickets k WHERE k.trade_id = t.id AND k.status = 'ACTIVE')",
+            (guild_id,),
+        )
+
+    # Tickets
+
+    async def open_ticket(self, trade_id: int, accepter_id: int) -> int | None:
+        """Atomically accept a trade: OPEN -> IN_TICKET and create the ticket row.
+
+        Of any number of simultaneous callers exactly one gets a ticket ID; the rest
+        get None. Also None if the accepter is the poster.
+        """
+        async with self.transaction() as conn:
+            async with conn.execute(
+                "UPDATE trades SET status = 'IN_TICKET' "
+                "WHERE id = ? AND status = 'OPEN' AND poster_id != ?",
+                (trade_id, accepter_id),
+            ) as cursor:
+                if cursor.rowcount != 1:
+                    return None
+            async with conn.execute(
+                "INSERT INTO tickets (trade_id, guild_id, poster_id, accepter_id) "
+                "SELECT id, guild_id, poster_id, ? FROM trades WHERE id = ?",
+                (accepter_id, trade_id),
+            ) as cursor:
+                return cursor.lastrowid
+
+    async def get_ticket(self, ticket_id: int) -> aiosqlite.Row | None:
+        return await self.fetchone("SELECT * FROM tickets WHERE id = ?", (ticket_id,))
+
+    async def get_ticket_by_channel(self, channel_id: int) -> aiosqlite.Row | None:
+        return await self.fetchone("SELECT * FROM tickets WHERE channel_id = ?", (channel_id,))
+
+    async def active_tickets_for_user(self, guild_id: int, user_id: int) -> list[aiosqlite.Row]:
+        return await self.fetchall(
+            "SELECT * FROM tickets WHERE guild_id = ? AND status = 'ACTIVE' "
+            "AND (poster_id = ? OR accepter_id = ?)",
+            (guild_id, user_id, user_id),
+        )
+
+    async def unclosed_tickets(self, guild_id: int) -> list[aiosqlite.Row]:
+        return await self.fetchall(
+            "SELECT * FROM tickets WHERE guild_id = ? AND closed_at IS NULL", (guild_id,)
+        )
+
+    async def set_ticket_channel(self, ticket_id: int, channel_id: int) -> None:
+        await self.execute(
+            "UPDATE tickets SET channel_id = ? WHERE id = ?", (channel_id, ticket_id)
+        )
+
+    async def set_ticket_message(self, ticket_id: int, message_id: int) -> None:
+        await self.execute(
+            "UPDATE tickets SET message_id = ? WHERE id = ?", (message_id, ticket_id)
+        )
+
+    async def mark_ticket_closed(self, ticket_id: int) -> bool:
+        """True only for the first caller."""
+        return (
+            await self.execute(
+                "UPDATE tickets SET closed_at = unixepoch() WHERE id = ? AND closed_at IS NULL",
+                (ticket_id,),
+            )
+            == 1
+        )
+
+    async def confirm_cancel(self, ticket_id: int, user_id: int) -> aiosqlite.Row | None:
+        """Record one trader's agreement to cancel. None if the ticket isn't active
+        or the user isn't one of its traders."""
+        async with self.transaction() as conn:
+            async with conn.execute(
+                "UPDATE tickets SET "
+                "poster_cancel_confirmed = CASE WHEN poster_id = ? THEN 1 ELSE poster_cancel_confirmed END, "
+                "accepter_cancel_confirmed = CASE WHEN accepter_id = ? THEN 1 ELSE accepter_cancel_confirmed END "
+                "WHERE id = ? AND status = 'ACTIVE' AND (poster_id = ? OR accepter_id = ?)",
+                (user_id, user_id, ticket_id, user_id, user_id),
+            ) as cursor:
+                if cursor.rowcount != 1:
+                    return None
+            async with conn.execute(
+                "SELECT * FROM tickets WHERE id = ?", (ticket_id,)
+            ) as cursor:
+                return await cursor.fetchone()
+
+    async def cancel_ticket(self, ticket_id: int, *, reopen: bool) -> bool:
+        """Cancel an active ticket and discard its pending vouches.
+
+        The trade goes back to OPEN if reopen, otherwise to DELETED. Returns False if
+        the ticket was no longer active, so only one of several callers succeeds.
+        """
+        async with self.transaction() as conn:
+            async with conn.execute(
+                "UPDATE tickets SET status = 'CANCELLED', ended_at = unixepoch() "
+                "WHERE id = ? AND status = 'ACTIVE'",
+                (ticket_id,),
+            ) as cursor:
+                if cursor.rowcount != 1:
+                    return False
+            await conn.execute("DELETE FROM vouches WHERE ticket_id = ?", (ticket_id,))
+            await conn.execute(
+                "UPDATE trades SET status = ? WHERE status = 'IN_TICKET' "
+                "AND id = (SELECT trade_id FROM tickets WHERE id = ?)",
+                ("OPEN" if reopen else "DELETED", ticket_id),
+            )
+        return True
+
+    async def acquire_cooldown(
+        self, guild_id: int, user_id: int, action: str, seconds: int
+    ) -> int:
+        """Start a cooldown if none is running. Returns 0 if started, else seconds left."""
+        now = int(time.time())
+        started = await self.execute(
+            "INSERT INTO cooldowns (guild_id, user_id, action, expires_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (guild_id, user_id, action) DO UPDATE SET expires_at = excluded.expires_at "
+            "WHERE cooldowns.expires_at <= ?",
+            (guild_id, user_id, action, now + seconds, now),
+        )
+        if started:
+            return 0
+        return max(1, await self.cooldown_remaining(guild_id, user_id, action))
 
     async def vouch_count(self, guild_id: int, user_id: int) -> int:
         """Vouches received on completed trades."""
