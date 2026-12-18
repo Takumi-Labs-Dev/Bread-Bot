@@ -441,7 +441,9 @@ class Tickets(commands.Cog):
         ticket_id = await self.db.open_ticket(trade["id"], accepter.id)
         if ticket_id is None:
             await interaction.followup.send(
-                "Sorry, someone else just accepted this trade.", ephemeral=True
+                "Sorry, this trade is no longer available. Someone else may have just "
+                "accepted it, or it expired.",
+                ephemeral=True,
             )
             return
 

@@ -38,12 +38,19 @@ async def make_trade_and_ticket(
     return trade_id, ticket_id
 
 
-def make_user(user_id: int, *, staff: bool = False) -> MagicMock:
+def make_user(
+    user_id: int, *, staff: bool = False, admin: bool = False, bot: bool = False
+) -> MagicMock:
     user = MagicMock(spec=discord.Member)
     user.id = user_id
+    user.bot = bot
     user.mention = f"<@{user_id}>"
-    user.guild_permissions = SimpleNamespace(administrator=False)
+    user.display_name = f"user{user_id}"
+    user.display_avatar = SimpleNamespace(url=f"https://cdn.example/{user_id}.png")
+    user.joined_at = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    user.guild_permissions = SimpleNamespace(administrator=admin)
     user.roles = [SimpleNamespace(id=STAFF_ROLE_ID)] if staff else []
+    user.send = AsyncMock()
     return user
 
 
@@ -90,10 +97,13 @@ class FakeResponse:
     def is_done(self) -> bool:
         return self._done
 
-    async def send_message(self, content=None, *, view=None, **_kwargs) -> None:
+    async def send_message(self, content=None, *, view=None, embed=None, **kwargs) -> None:
         self._done = True
         self.view = view
+        self.ephemeral = kwargs.get("ephemeral", False)
         self._interaction.texts.append(content)
+        if embed is not None:
+            self._interaction.embeds.append(embed)
 
     async def defer(self, **_kwargs) -> None:
         self._done = True
@@ -102,17 +112,21 @@ class FakeResponse:
         self._done = True
         self.modal = modal
 
-    async def edit_message(self, *, content=None, **_kwargs) -> None:
+    async def edit_message(self, *, content=None, embed=None, **_kwargs) -> None:
         self._done = True
         self._interaction.texts.append(content)
+        if embed is not None:
+            self._interaction.embeds.append(embed)
 
 
 class FakeFollowup:
     def __init__(self, interaction: "FakeInteraction") -> None:
         self._interaction = interaction
 
-    async def send(self, content=None, **_kwargs) -> None:
+    async def send(self, content=None, *, embed=None, **_kwargs) -> None:
         self._interaction.texts.append(content)
+        if embed is not None:
+            self._interaction.embeds.append(embed)
 
 
 class FakeInteraction:
@@ -125,6 +139,8 @@ class FakeInteraction:
         self.guild_id = GUILD_ID
         self.channel_id = channel_id
         self.texts: list[str | None] = []
+        self.embeds: list[discord.Embed] = []
+        self.guild = bot.guild
         self.response = FakeResponse(self)
         self.followup = FakeFollowup(self)
 
@@ -136,9 +152,29 @@ class FakeInteraction:
         return "\n".join(t for t in self.texts if t)
 
 
+class FakeGuild:
+    """Members who are in the server. Anyone else raises NotFound when fetched."""
+
+    def __init__(self) -> None:
+        self.members: dict[int, MagicMock] = {}
+
+    def add_member(self, user: MagicMock) -> MagicMock:
+        self.members[user.id] = user
+        return user
+
+    def get_member(self, user_id: int):
+        return self.members.get(user_id)
+
+    async def fetch_member(self, user_id: int):
+        if user_id not in self.members:
+            raise discord.NotFound(MagicMock(status=404, reason="Not Found"), "unknown member")
+        return self.members[user_id]
+
+
 class FakeBot:
     def __init__(self, db) -> None:
         self.db = db
+        self.guild = FakeGuild()
         self.config = SimpleNamespace(
             guild_id=GUILD_ID,
             staff_role_id=STAFF_ROLE_ID,
@@ -165,6 +201,9 @@ class FakeBot:
     def get_channel(self, channel_id: int):
         return self.channels.get(channel_id)
 
+    def get_guild(self, guild_id: int):
+        return self.guild if guild_id == GUILD_ID else None
+
     async def fetch_channel(self, channel_id: int):
         channel = self.channels.get(channel_id)
         if channel is None:
@@ -175,3 +214,76 @@ class FakeBot:
 def transcripts_sent(log_channel: MagicMock) -> int:
     """How many transcript files were uploaded to the log channel."""
     return sum(1 for call in log_channel.send.await_args_list if "file" in call.kwargs)
+
+
+# ---------------------------------------------------------------- direct seeding
+# Fast ways to put finished trades in the database without playing through the flow.
+
+
+async def seed_trade(
+    db,
+    poster: int,
+    accepter: int | None = None,
+    *,
+    trade_status: str = "COMPLETED",
+    ticket_status: str | None = "COMPLETED",
+) -> tuple[int, int | None]:
+    """A trade (and, if accepter is given, a ticket) in exactly the states asked for."""
+    async with db.transaction() as conn:
+        async with conn.execute(
+            "INSERT INTO trades (guild_id, poster_id, status, expires_at, completed_at) "
+            "VALUES (?, ?, ?, 9999999999, CASE WHEN ? = 'COMPLETED' THEN unixepoch() END)",
+            (GUILD_ID, poster, trade_status, trade_status),
+        ) as cursor:
+            trade_id = cursor.lastrowid
+        ticket_id = None
+        if accepter is not None:
+            async with conn.execute(
+                "INSERT INTO tickets (trade_id, guild_id, poster_id, accepter_id, status) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (trade_id, GUILD_ID, poster, accepter, ticket_status),
+            ) as cursor:
+                ticket_id = cursor.lastrowid
+    return trade_id, ticket_id
+
+
+async def seed_vouch(
+    db, trade_id: int, ticket_id: int, voucher: int, target: int, rating: int = 5, comment: str = ""
+) -> None:
+    await db.execute(
+        "INSERT INTO vouches (trade_id, ticket_id, guild_id, voucher_id, target_id, rating, comment) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (trade_id, ticket_id, GUILD_ID, voucher, target, rating, comment),
+    )
+
+
+async def seed_completed(
+    db, poster: int, accepter: int, *, to_accepter: int | None = 5, to_poster: int | None = None,
+    comment: str = "",
+) -> tuple[int, int]:
+    """A completed trade. to_accepter / to_poster are the ratings each side gave (None = none)."""
+    trade_id, ticket_id = await seed_trade(db, poster, accepter)
+    if to_accepter is not None:
+        await seed_vouch(db, trade_id, ticket_id, poster, accepter, to_accepter, comment)
+    if to_poster is not None:
+        await seed_vouch(db, trade_id, ticket_id, accepter, poster, to_poster, comment)
+    return trade_id, ticket_id
+
+
+async def post_trade(
+    db, poster: int, offer=(("Bread", 1),), request=(("Gold", 1),), *, lifetime: int = 3600,
+    channel_id: int = 8000,
+) -> int:
+    """A normal open listing with a post, like the trade builder makes."""
+    trade_id = await db.create_trade(
+        GUILD_ID,
+        poster,
+        None,
+        [(n, q, None) for n, q in offer],
+        [(n, q, None) for n, q in request],
+        max_active=1000,
+        cooldown_seconds=0,
+        lifetime_seconds=lifetime,
+    )
+    await db.set_trade_message(trade_id, channel_id, 9000 + trade_id)
+    return trade_id

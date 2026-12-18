@@ -10,6 +10,7 @@ Contract for other cogs:
 
 import logging
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -928,6 +929,10 @@ class Trades(commands.Cog):
             return
         if trade["status"] != "OPEN":
             await tell(interaction, "Sorry, this trade is no longer available.")
+            return
+        if trade["expires_at"] <= int(time.time()):
+            # Not swept yet (for example, it ran out while the bot was offline).
+            await tell(interaction, "Sorry, this listing has expired.")
             return
         tickets = self.bot.get_cog("Tickets")
         start = getattr(tickets, "start_ticket", None)
