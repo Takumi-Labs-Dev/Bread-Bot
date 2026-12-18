@@ -8,6 +8,7 @@ Contract for other cogs:
   trade ID after a post goes live.
 """
 
+import functools
 import logging
 import re
 import time
@@ -172,6 +173,23 @@ async def report_error(interaction: discord.Interaction, error: Exception) -> No
     await tell(interaction, "Something went wrong. Please try again in a moment.")
 
 
+def friendly_errors(callback):
+    """Make a persistent button's callback report its own failures.
+
+    discord.py never calls DynamicItem.on_error: its dispatcher only logs an exception
+    from a callback, so without this the user would see a bare "interaction failed".
+    """
+
+    @functools.wraps(callback)
+    async def wrapper(self, interaction: discord.Interaction) -> None:
+        try:
+            await callback(self, interaction)
+        except Exception as error:
+            await self.on_error(interaction, error)
+
+    return wrapper
+
+
 def in_guild(interaction: discord.Interaction) -> bool:
     return interaction.guild_id == interaction.client.config.guild_id and isinstance(
         interaction.user, discord.Member
@@ -199,6 +217,7 @@ class CreateTradeButton(
     ) -> "CreateTradeButton":
         return cls()
 
+    @friendly_errors
     async def callback(self, interaction: discord.Interaction) -> None:
         await interaction.client.get_cog("Trades").start_builder(interaction)
 
@@ -226,6 +245,7 @@ class AcceptButton(
     ) -> "AcceptButton":
         return cls(int(match["id"]))
 
+    @friendly_errors
     async def callback(self, interaction: discord.Interaction) -> None:
         await interaction.client.get_cog("Trades").accept(interaction, self.trade_id)
 
@@ -253,6 +273,7 @@ class DeleteButton(
     ) -> "DeleteButton":
         return cls(int(match["id"]))
 
+    @friendly_errors
     async def callback(self, interaction: discord.Interaction) -> None:
         await interaction.client.get_cog("Trades").begin_delete(interaction, self.trade_id)
 
@@ -866,6 +887,16 @@ class Trades(commands.Cog):
         finally:
             view.stop()
         await self.db.set_trade_message(trade_id, channel.id, message.id)
+        # The post was live before we recorded its message id, so someone may have accepted
+        # (or the poster left or got banned) in that gap. Those changes couldn't find the
+        # post to update, so catch it up now instead of leaving a dead Accept button.
+        current = await self.db.get_trade(trade_id)
+        if current is not None and current["status"] != "OPEN":
+            if current["status"] == "DELETED":
+                await self.remove_post(trade_id)
+            else:
+                await self.refresh_post(trade_id)
+            return True, message.jump_url
         self.bot.dispatch("trade_posted", trade_id)
         return True, message.jump_url
 

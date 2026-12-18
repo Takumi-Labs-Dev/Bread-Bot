@@ -27,7 +27,7 @@ import discord
 from discord.ext import commands
 
 from cogs.admin import is_staff_or_admin
-from cogs.trades import in_guild, report_error, safe, tell
+from cogs.trades import friendly_errors, in_guild, report_error, safe, tell
 from database import MAX_VOUCH_COMMENT
 
 log = logging.getLogger("bread.tickets")
@@ -97,6 +97,7 @@ class TicketButton(
     ) -> "TicketButton":
         return cls(match["action"], int(match["trade"]), int(match["ticket"]))
 
+    @friendly_errors
     async def callback(self, interaction: discord.Interaction) -> None:
         await interaction.client.get_cog("Tickets").handle_button(
             interaction, self.action, self.trade_id, self.ticket_id
