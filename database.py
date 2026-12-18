@@ -5,6 +5,7 @@ serialized by a lock, so a transaction can never interleave with other queries.
 """
 
 import asyncio
+import time
 from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -125,6 +126,19 @@ CREATE TABLE IF NOT EXISTS cooldowns (
     PRIMARY KEY (guild_id, user_id, action)
 );
 """
+
+
+class PostRefused(Exception):
+    """A trade can't be posted. reason is 'banned', 'limit' or 'cooldown'."""
+
+    def __init__(self, reason: str, retry_after: int = 0) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.retry_after = retry_after
+
+
+# Statuses that count against a user's listing limit.
+ACTIVE_STATUSES = ("OPEN", "IN_TICKET")
 
 
 class Database:
@@ -271,6 +285,153 @@ class Database:
             "ON CONFLICT (guild_id, key) DO UPDATE SET value = excluded.value",
             (guild_id, key, value),
         )
+
+    async def catalog_get(self, guild_id: int, entry_id: int) -> aiosqlite.Row | None:
+        return await self.fetchone(
+            "SELECT * FROM catalog WHERE guild_id = ? AND id = ?", (guild_id, entry_id)
+        )
+
+    # Bans and cooldowns
+
+    async def is_banned(self, guild_id: int, user_id: int) -> bool:
+        row = await self.fetchone(
+            "SELECT 1 FROM bans WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        )
+        return row is not None
+
+    async def cooldown_remaining(self, guild_id: int, user_id: int, action: str) -> int:
+        row = await self.fetchone(
+            "SELECT expires_at FROM cooldowns WHERE guild_id = ? AND user_id = ? AND action = ?",
+            (guild_id, user_id, action),
+        )
+        return max(0, row["expires_at"] - int(time.time())) if row else 0
+
+    async def clear_cooldown(self, guild_id: int, user_id: int, action: str) -> None:
+        await self.execute(
+            "DELETE FROM cooldowns WHERE guild_id = ? AND user_id = ? AND action = ?",
+            (guild_id, user_id, action),
+        )
+
+    # Trades
+
+    async def count_active_listings(self, guild_id: int, user_id: int) -> int:
+        row = await self.fetchone(
+            "SELECT COUNT(*) FROM trades WHERE guild_id = ? AND poster_id = ? "
+            "AND status IN ('OPEN', 'IN_TICKET')",
+            (guild_id, user_id),
+        )
+        return row[0]
+
+    async def create_trade(
+        self,
+        guild_id: int,
+        poster_id: int,
+        note: str | None,
+        offer: Sequence[tuple[str, int, int | None]],
+        request: Sequence[tuple[str, int, int | None]],
+        *,
+        max_active: int,
+        cooldown_seconds: int,
+        lifetime_seconds: int,
+    ) -> int:
+        """Check the ban, listing limit and cooldown, then insert the trade and its items.
+
+        Everything happens in one transaction, so two clicks at the same moment
+        can't both get past the limits. Items are (name, quantity, catalog_id).
+        Raises PostRefused. Returns the new trade ID.
+        """
+        now = int(time.time())
+        async with self.transaction() as conn:
+            async with conn.execute(
+                "SELECT 1 FROM bans WHERE guild_id = ? AND user_id = ?", (guild_id, poster_id)
+            ) as cursor:
+                if await cursor.fetchone():
+                    raise PostRefused("banned")
+            async with conn.execute(
+                "SELECT COUNT(*) FROM trades WHERE guild_id = ? AND poster_id = ? "
+                "AND status IN ('OPEN', 'IN_TICKET')",
+                (guild_id, poster_id),
+            ) as cursor:
+                if (await cursor.fetchone())[0] >= max_active:
+                    raise PostRefused("limit")
+            async with conn.execute(
+                "SELECT expires_at FROM cooldowns "
+                "WHERE guild_id = ? AND user_id = ? AND action = 'post'",
+                (guild_id, poster_id),
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row and row["expires_at"] > now:
+                    raise PostRefused("cooldown", row["expires_at"] - now)
+
+            async with conn.execute(
+                "INSERT INTO trades (guild_id, poster_id, note, created_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (guild_id, poster_id, note, now, now + lifetime_seconds),
+            ) as cursor:
+                trade_id = cursor.lastrowid
+            for side, items in (("OFFER", offer), ("REQUEST", request)):
+                for position, (name, quantity, catalog_id) in enumerate(items):
+                    if catalog_id is not None:
+                        # The entry may have been removed while the user was building.
+                        async with conn.execute(
+                            "SELECT 1 FROM catalog WHERE id = ?", (catalog_id,)
+                        ) as cursor:
+                            if not await cursor.fetchone():
+                                catalog_id = None
+                    await conn.execute(
+                        "INSERT INTO trade_items (trade_id, side, position, catalog_id, name, quantity) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (trade_id, side, position, catalog_id, name, quantity),
+                    )
+            await conn.execute(
+                "INSERT INTO cooldowns (guild_id, user_id, action, expires_at) "
+                "VALUES (?, ?, 'post', ?) "
+                "ON CONFLICT (guild_id, user_id, action) DO UPDATE SET expires_at = excluded.expires_at",
+                (guild_id, poster_id, now + cooldown_seconds),
+            )
+        return trade_id
+
+    async def get_trade(self, trade_id: int) -> aiosqlite.Row | None:
+        return await self.fetchone("SELECT * FROM trades WHERE id = ?", (trade_id,))
+
+    async def get_trade_items(self, trade_id: int) -> list[aiosqlite.Row]:
+        return await self.fetchall(
+            "SELECT * FROM trade_items WHERE trade_id = ? ORDER BY side, position", (trade_id,)
+        )
+
+    async def set_trade_message(self, trade_id: int, channel_id: int, message_id: int) -> None:
+        await self.execute(
+            "UPDATE trades SET channel_id = ?, message_id = ? WHERE id = ?",
+            (channel_id, message_id, trade_id),
+        )
+
+    async def transition_trade(
+        self, trade_id: int, expected: str, new: str, *, poster_id: int | None = None
+    ) -> bool:
+        """Atomically move a trade from one status to another.
+
+        Returns False if the trade wasn't in the expected status (or isn't the
+        given poster's), so of two simultaneous callers only one gets True.
+        """
+        sql = (
+            "UPDATE trades SET status = ?, "
+            "completed_at = CASE WHEN ? = 'COMPLETED' THEN unixepoch() ELSE completed_at END "
+            "WHERE id = ? AND status = ?"
+        )
+        params: list[Any] = [new, new, trade_id, expected]
+        if poster_id is not None:
+            sql += " AND poster_id = ?"
+            params.append(poster_id)
+        return await self.execute(sql, params) == 1
+
+    async def vouch_count(self, guild_id: int, user_id: int) -> int:
+        """Vouches received on completed trades."""
+        row = await self.fetchone(
+            "SELECT COUNT(*) FROM vouches v JOIN trades t ON t.id = v.trade_id "
+            "WHERE v.guild_id = ? AND v.target_id = ? AND t.status = 'COMPLETED'",
+            (guild_id, user_id),
+        )
+        return row[0]
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
