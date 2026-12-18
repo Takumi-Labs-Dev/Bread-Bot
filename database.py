@@ -8,6 +8,7 @@ import asyncio
 import time
 from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -73,7 +74,9 @@ CREATE TABLE IF NOT EXISTS tickets (
                               CHECK (accepter_cancel_confirmed IN (0, 1)),
     created_at                INTEGER NOT NULL DEFAULT (unixepoch()),
     ended_at                  INTEGER,
-    closed_at                 INTEGER
+    closed_at                 INTEGER,
+    transcript_saved          INTEGER NOT NULL DEFAULT 0
+                              CHECK (transcript_saved IN (0, 1))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS tickets_one_active_per_trade
     ON tickets (trade_id) WHERE status = 'ACTIVE';
@@ -141,6 +144,29 @@ class PostRefused(Exception):
 # Statuses that count against a user's listing limit.
 ACTIVE_STATUSES = ("OPEN", "IN_TICKET")
 
+MAX_VOUCH_COMMENT = 300
+
+
+@dataclass(frozen=True)
+class VouchResult:
+    """What happened to a vouch attempt.
+
+    status is one of:
+      recorded   saved; the other trader hasn't vouched yet
+      completed  saved, and it was the second vouch, so the trade is now COMPLETED
+      duplicate  this person already vouched on this trade
+      not_trader the voucher is not one of the ticket's two traders
+      ended      the ticket is no longer active (cancelled or already completed)
+    target_id is who was vouched for, when the vouch was saved.
+    """
+
+    status: str
+    target_id: int | None = None
+
+    @property
+    def saved(self) -> bool:
+        return self.status in ("recorded", "completed")
+
 
 class Database:
     def __init__(self, path: Path | str) -> None:
@@ -173,6 +199,11 @@ class Database:
             columns = {row["name"] for row in await cursor.fetchall()}
         if "message_id" not in columns:
             await self.conn.execute("ALTER TABLE tickets ADD COLUMN message_id INTEGER")
+        if "transcript_saved" not in columns:
+            await self.conn.execute(
+                "ALTER TABLE tickets ADD COLUMN transcript_saved INTEGER NOT NULL DEFAULT 0 "
+                "CHECK (transcript_saved IN (0, 1))"
+            )
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -571,6 +602,117 @@ class Database:
             (guild_id, user_id),
         )
         return row[0]
+
+    # Vouches
+
+    async def ticket_vouches(self, ticket_id: int) -> list[aiosqlite.Row]:
+        """Every vouch left in a ticket, oldest first. Pending vouches included."""
+        return await self.fetchall(
+            "SELECT * FROM vouches WHERE ticket_id = ? ORDER BY id", (ticket_id,)
+        )
+
+    async def add_vouch(
+        self, ticket_id: int, voucher_id: int, rating: int, comment: str
+    ) -> VouchResult:
+        """Record a vouch and, if it is the second one, complete the trade.
+
+        The ticket check, the trader check, the duplicate check, the insert and the
+        completion all happen in one transaction. So two clicks at once save one
+        vouch, a vouch racing a cancel is either saved before the cancel (and then
+        deleted by it) or refused, and of two vouches at once exactly one completes
+        the trade. The target is always the other trader; it can't be chosen.
+        """
+        async with self.transaction() as conn:
+            ticket = await self._active_ticket(conn, ticket_id)
+            if ticket is None:
+                return VouchResult("ended")
+            if voucher_id == ticket["poster_id"]:
+                target_id = ticket["accepter_id"]
+            elif voucher_id == ticket["accepter_id"]:
+                target_id = ticket["poster_id"]
+            else:
+                return VouchResult("not_trader")
+            async with conn.execute(
+                "INSERT INTO vouches "
+                "(trade_id, ticket_id, guild_id, voucher_id, target_id, rating, comment) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT (trade_id, voucher_id) DO NOTHING",
+                (
+                    ticket["trade_id"],
+                    ticket_id,
+                    ticket["guild_id"],
+                    voucher_id,
+                    target_id,
+                    rating,
+                    comment,
+                ),
+            ) as cursor:
+                if cursor.rowcount != 1:
+                    return VouchResult("duplicate")
+            async with conn.execute(
+                "SELECT COUNT(*) FROM vouches WHERE ticket_id = ?", (ticket_id,)
+            ) as cursor:
+                vouched = (await cursor.fetchone())[0]
+            if vouched >= 2:
+                await self._complete(conn, ticket)
+                return VouchResult("completed", target_id)
+        return VouchResult("recorded", target_id)
+
+    async def resolve_ticket(self, ticket_id: int) -> str:
+        """Staff completes a trade where one trader never vouched.
+
+        Needs at least one vouch, since a vouch is the only evidence the exchange
+        happened. Only the vouches already given count. Returns 'completed',
+        'no_vouches' or 'ended' (the ticket wasn't active).
+        """
+        async with self.transaction() as conn:
+            ticket = await self._active_ticket(conn, ticket_id)
+            if ticket is None:
+                return "ended"
+            async with conn.execute(
+                "SELECT COUNT(*) FROM vouches WHERE ticket_id = ?", (ticket_id,)
+            ) as cursor:
+                if (await cursor.fetchone())[0] == 0:
+                    return "no_vouches"
+            await self._complete(conn, ticket)
+        return "completed"
+
+    async def mark_transcript_saved(self, ticket_id: int) -> None:
+        await self.execute("UPDATE tickets SET transcript_saved = 1 WHERE id = ?", (ticket_id,))
+
+    @staticmethod
+    async def _active_ticket(
+        conn: aiosqlite.Connection, ticket_id: int
+    ) -> aiosqlite.Row | None:
+        async with conn.execute(
+            "SELECT * FROM tickets WHERE id = ? AND status = 'ACTIVE'", (ticket_id,)
+        ) as cursor:
+            return await cursor.fetchone()
+
+    @staticmethod
+    async def _complete(conn: aiosqlite.Connection, ticket: aiosqlite.Row) -> None:
+        """ACTIVE -> COMPLETED for the ticket and its trade. Call inside a transaction.
+
+        Raises if either was not in the expected state, which rolls everything back
+        rather than leaving a ticket and a trade that disagree.
+        """
+        async with conn.execute(
+            "UPDATE tickets SET status = 'COMPLETED', ended_at = unixepoch() "
+            "WHERE id = ? AND status = 'ACTIVE'",
+            (ticket["id"],),
+        ) as cursor:
+            ticket_done = cursor.rowcount == 1
+        async with conn.execute(
+            "UPDATE trades SET status = 'COMPLETED', completed_at = unixepoch() "
+            "WHERE id = ? AND status = 'IN_TICKET'",
+            (ticket["trade_id"],),
+        ) as cursor:
+            trade_done = cursor.rowcount == 1
+        if not (ticket_done and trade_done):
+            raise RuntimeError(
+                f"Can't complete ticket {ticket['id']}: ticket and trade {ticket['trade_id']} "
+                "are not both active"
+            )
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:

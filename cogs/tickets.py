@@ -1,11 +1,19 @@
-"""Trade tickets: accepting, private channels, cancelling, closing and calling staff.
+"""Trade tickets: accepting, private channels, vouching, completing, cancelling,
+closing and calling staff.
 
-Vouching and completion arrive in Stage 5. Contract for that stage:
+Contract:
 - Tickets.end_cancelled(ticket_id, reopen=..., notice=...) cancels an active ticket.
 - Tickets.update_ticket_message(ticket_id) re-renders the ticket's first message.
 - Tickets.save_transcript(ticket, channel) uploads a transcript to the log channel.
+- Tickets.finish_completion(ticket_id) does everything after a trade completes: updates
+  the original post and the ticket message, reveals the vouches, saves the transcript.
 - Ticket buttons carry both IDs: bread:ticket:<action>:<trade_id>:<ticket_id>. The
   ticket ID stops a button in an old, cancelled ticket from touching a newer one.
+
+Vouching: the Vouch button opens a modal; the modal's submit is what writes, through
+Database.add_vouch, which does every check and the completion in one transaction.
+A vouch is stored the moment it's given but only counts once its trade is COMPLETED
+(Database.vouch_count), and cancelling the ticket deletes the pending vouches.
 """
 
 import asyncio
@@ -19,7 +27,8 @@ import discord
 from discord.ext import commands
 
 from cogs.admin import is_staff_or_admin
-from cogs.trades import in_guild, report_error, tell
+from cogs.trades import in_guild, report_error, safe, tell
+from database import MAX_VOUCH_COMMENT
 
 log = logging.getLogger("bread.tickets")
 
@@ -33,7 +42,29 @@ TICKET_BUTTONS = {
     "cancel": ("Cancel Trade", "✖️", discord.ButtonStyle.danger),
     "staff": ("Call Staff", "🛎️", discord.ButtonStyle.secondary),
     "close": ("Close Ticket", "🔒", discord.ButtonStyle.secondary),
+    "resolve": ("Resolve", "🛠️", discord.ButtonStyle.secondary),  # staff only
 }
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def parse_rating(raw: str) -> int:
+    """A single digit from 1 to 5. Raises ValueError with a user-facing message."""
+    text = raw.strip()
+    if len(text) != 1 or text not in "12345":
+        raise ValueError("The rating must be a whole number from 1 to 5.")
+    return int(text)
+
+
+def clean_comment(raw: str) -> str:
+    """A one-line comment of 1 to MAX_VOUCH_COMMENT characters. Raises ValueError."""
+    comment = " ".join(raw.split())
+    if not comment:
+        raise ValueError("Please write a short comment about the trade.")
+    if len(comment) > MAX_VOUCH_COMMENT:
+        raise ValueError(f"Comments can be at most {MAX_VOUCH_COMMENT} characters.")
+    return comment
 
 
 # ---------------------------------------------------------------- buttons
@@ -41,7 +72,7 @@ TICKET_BUTTONS = {
 
 class TicketButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"bread:ticket:(?P<action>vouch|cancel|staff|close):(?P<trade>[0-9]+):(?P<ticket>[0-9]+)",
+    template=r"bread:ticket:(?P<action>vouch|cancel|staff|close|resolve):(?P<trade>[0-9]+):(?P<ticket>[0-9]+)",
 ):
     def __init__(
         self, action: str, trade_id: int, ticket_id: int, *, disabled: bool = False
@@ -69,6 +100,39 @@ class TicketButton(
     async def callback(self, interaction: discord.Interaction) -> None:
         await interaction.client.get_cog("Tickets").handle_button(
             interaction, self.action, self.trade_id, self.ticket_id
+        )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        await report_error(interaction, error)
+
+
+class VouchModal(discord.ui.Modal):
+    """Rating and comment. Nothing is saved until this is submitted, and the target is
+    never part of the form: Database.add_vouch always picks the other trader."""
+
+    def __init__(self, trade_id: int, ticket_id: int) -> None:
+        super().__init__(title="Vouch for your trading partner")
+        self.trade_id = trade_id
+        self.ticket_id = ticket_id
+        self.rating = discord.ui.TextInput(
+            label="Rating (1 to 5)",
+            placeholder="5 = great, 1 = bad",
+            min_length=1,
+            max_length=1,
+        )
+        self.comment = discord.ui.TextInput(
+            label="Comment",
+            style=discord.TextStyle.paragraph,
+            placeholder="How did the trade go?",
+            min_length=1,
+            max_length=MAX_VOUCH_COMMENT,
+        )
+        self.add_item(self.rating)
+        self.add_item(self.comment)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.client.get_cog("Tickets").submit_vouch(
+            interaction, self.trade_id, self.ticket_id, self.rating.value, self.comment.value
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
@@ -120,6 +184,9 @@ class Tickets(commands.Cog):
         self.bot = bot
         self.db = bot.db
         self._reconciled = False
+        # Tickets whose completion steps are running, so a startup repair can't
+        # run them a second time alongside the vouch that just completed the trade.
+        self._finishing: set[int] = set()
 
     # -- helpers
 
@@ -136,7 +203,7 @@ class Tickets(commands.Cog):
                     action,
                     ticket["trade_id"],
                     ticket["id"],
-                    disabled=ended and action in ("vouch", "cancel"),
+                    disabled=ended and action in ("vouch", "cancel", "resolve"),
                 )
             )
         return view
@@ -145,6 +212,18 @@ class Tickets(commands.Cog):
         trade = await self.db.get_trade(ticket["trade_id"])
         items = await self.db.get_trade_items(ticket["trade_id"])
         embed = await self.trades.trade_embed(trade, items)
+        if ticket["status"] != "CANCELLED":
+            # Who has vouched, never what they said: ratings stay hidden until the trade
+            # completes, so nobody can retaliate against a rating they've already seen.
+            done = {v["voucher_id"] for v in await self.db.ticket_vouches(ticket["id"])}
+            embed.add_field(
+                name="Vouching",
+                value="\n".join(
+                    f"{'✅' if user_id in done else '⏳'} <@{user_id}>"
+                    for user_id in (ticket["poster_id"], ticket["accepter_id"])
+                ),
+                inline=False,
+            )
         embed.set_footer(text=f"Ticket: {ticket['status'].title()}")
         return embed
 
@@ -255,7 +334,73 @@ class Tickets(commands.Cog):
         except discord.HTTPException:
             log.error("Could not save transcript for ticket %s", ticket["id"], exc_info=True)
             return False
+        await self.db.mark_transcript_saved(ticket["id"])
         return True
+
+    async def _best_effort(self, what: str, step: Awaitable[object]) -> None:
+        """Run one step of a longer job. A failure is logged and the job carries on."""
+        try:
+            await step
+        except Exception:
+            log.exception("Could not %s", what)
+
+    async def finish_completion(
+        self, ticket_id: int, *, resolved_by: int | None = None, announce: bool = True
+    ) -> None:
+        """Everything that follows a trade becoming COMPLETED.
+
+        The status change itself is already committed (Database.add_vouch or
+        resolve_ticket). This updates the original post and the ticket message, reveals
+        the vouches in the ticket, saves the transcript and writes to the log channel.
+        Each step is independent, so one failing doesn't skip the rest. announce=False
+        is for the startup repair, which skips the messages that might already exist.
+        """
+        if ticket_id in self._finishing:
+            return
+        self._finishing.add(ticket_id)
+        try:
+            ticket = await self.db.get_ticket(ticket_id)
+            if ticket is None or ticket["status"] != "COMPLETED":
+                return
+            channel = self.ticket_channel(ticket)
+            await self._best_effort(
+                "update the original post", self.trades.refresh_post(ticket["trade_id"])
+            )
+            await self._best_effort("update the ticket message", self.update_ticket_message(ticket_id))
+            if announce and channel is not None:
+                await self._best_effort(
+                    "announce the completion", self._announce_completion(ticket, channel, resolved_by)
+                )
+            # After the announcement, so the transcript includes it.
+            saved = channel is not None and await self.save_transcript(ticket, channel)
+            if announce:
+                how = f"resolved by <@{resolved_by}>" if resolved_by else "both traders vouched"
+                note = "" if saved else " I couldn't save its transcript; closing the ticket will try again."
+                await self.log_event(f"✅ Trade #{ticket['trade_id']} completed ({how}).{note}")
+            elif not saved:
+                log.warning("Transcript for completed ticket %s is still not saved", ticket_id)
+        finally:
+            self._finishing.discard(ticket_id)
+
+    async def _announce_completion(
+        self, ticket, channel: discord.TextChannel, resolved_by: int | None
+    ) -> None:
+        vouches = await self.db.ticket_vouches(ticket["id"])
+        lines = [f"✅ **Trade #{ticket['trade_id']} is complete!**"]
+        lines += [
+            f"⭐ <@{v['voucher_id']}> → <@{v['target_id']}>: **{v['rating']}/5** · {safe(v['comment'])}"
+            for v in vouches
+        ]
+        if resolved_by is not None:
+            vouched = {v["voucher_id"] for v in vouches}
+            for user_id in (ticket["poster_id"], ticket["accepter_id"]):
+                if user_id not in vouched:
+                    lines.append(
+                        f"<@{user_id}> didn't vouch, so staff (<@{resolved_by}>) resolved the trade. "
+                        "Only the vouch above counts."
+                    )
+        lines.append("Press **Close Ticket** when you're finished here.")
+        await channel.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
 
     # -- accepting
 
@@ -399,14 +544,152 @@ class Tickets(commands.Cog):
             await self.on_call_staff(interaction, ticket)
         elif action == "close":
             await self.on_close(interaction, ticket, trader, staff)
+        elif action == "resolve":
+            await self.on_resolve(interaction, ticket, trader, staff)
+
+    # -- vouching
 
     async def on_vouch(self, interaction: discord.Interaction, ticket, trader: bool) -> None:
+        """The Vouch button. Checks only to be friendly; submit_vouch is what enforces."""
         if not trader:
             await tell(interaction, "Only the two traders can vouch.")
-        elif ticket["status"] != "ACTIVE":
-            await tell(interaction, "This trade is already finished.")
+            return
+        if ticket["status"] != "ACTIVE":
+            await tell(interaction, f"This trade is already {ticket['status'].lower()}.")
+            return
+        vouches = await self.db.ticket_vouches(ticket["id"])
+        if any(v["voucher_id"] == interaction.user.id for v in vouches):
+            other = (
+                ticket["accepter_id"]
+                if interaction.user.id == ticket["poster_id"]
+                else ticket["poster_id"]
+            )
+            await tell(
+                interaction,
+                f"You already vouched. The trade completes when <@{other}> vouches too.",
+            )
+            return
+        await interaction.response.send_modal(VouchModal(ticket["trade_id"], ticket["id"]))
+
+    async def submit_vouch(
+        self,
+        interaction: discord.Interaction,
+        trade_id: int,
+        ticket_id: int,
+        raw_rating: str,
+        raw_comment: str,
+    ) -> None:
+        """The vouch modal was submitted. The only place a vouch is written."""
+        if not in_guild(interaction):
+            await tell(interaction, "You can only vouch inside the server.")
+            return
+        try:
+            rating = parse_rating(raw_rating)
+            comment = clean_comment(raw_comment)
+        except ValueError as exc:
+            await tell(interaction, f"{exc} Press **Vouch** to try again.")
+            return
+        ticket = await self.db.get_ticket(ticket_id)
+        if (
+            ticket is None
+            or ticket["trade_id"] != trade_id
+            or ticket["guild_id"] != interaction.guild_id
+            or interaction.channel_id != ticket["channel_id"]
+        ):
+            await tell(interaction, "This ticket isn't valid any more.")
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        # Who may vouch, for whom, once, and only while the ticket is active, is all
+        # decided inside this one call.
+        result = await self.db.add_vouch(ticket_id, interaction.user.id, rating, comment)
+
+        if result.status == "not_trader":
+            await tell(interaction, "Only the two traders can vouch.")
+        elif result.status == "duplicate":
+            await tell(interaction, "You already vouched for this trade.")
+        elif result.status == "ended":
+            ticket = await self.db.get_ticket(ticket_id)
+            await tell(
+                interaction,
+                f"This trade is already {ticket['status'].lower()}, so your vouch wasn't saved.",
+            )
+        elif result.status == "completed":
+            await tell(interaction, "✅ Vouch saved. Both of you have vouched, so the trade is complete!")
+            await self.finish_completion(ticket_id)
         else:
-            await tell(interaction, "Vouching isn't switched on yet. Check back soon!")
+            await tell(
+                interaction,
+                f"✅ Vouch saved. It counts once <@{result.target_id}> vouches too "
+                "(or if the trade is completed another way).",
+            )
+            await self.update_ticket_message(ticket_id)
+            channel = self.ticket_channel(ticket)
+            if channel is not None:
+                try:
+                    await channel.send(
+                        f"⭐ {interaction.user.mention} has vouched. <@{result.target_id}>, "
+                        "press **Vouch** when you're ready. Ratings are shown once you've both vouched.",
+                        allowed_mentions=discord.AllowedMentions(
+                            users=[discord.Object(id=result.target_id)], roles=False, everyone=False
+                        ),
+                    )
+                except discord.HTTPException:
+                    log.warning("Could not post vouch notice in ticket %s", ticket_id, exc_info=True)
+
+    async def on_resolve(
+        self, interaction: discord.Interaction, ticket, trader: bool, staff: bool
+    ) -> None:
+        """Staff completes a trade where one trader never vouches."""
+        if not staff:
+            await tell(interaction, "Only staff can resolve a trade.")
+            return
+        if trader:
+            await tell(
+                interaction, "You're one of the traders, so another staff member has to resolve this."
+            )
+            return
+        if ticket["status"] != "ACTIVE":
+            await tell(interaction, f"This trade is already {ticket['status'].lower()}.")
+            return
+        vouched = {v["voucher_id"] for v in await self.db.ticket_vouches(ticket["id"])}
+        if not vouched:
+            await tell(
+                interaction,
+                "Nobody has vouched yet, so there's nothing to resolve. "
+                "Ask the traders to vouch, or cancel the trade.",
+            )
+            return
+        waiting = ", ".join(
+            f"<@{u}>" for u in (ticket["poster_id"], ticket["accepter_id"]) if u not in vouched
+        )
+        ticket_id = ticket["id"]
+
+        async def action(i: discord.Interaction) -> None:
+            await self._resolve(i, ticket_id)
+
+        await interaction.response.send_message(
+            f"Mark trade #{ticket['trade_id']} complete? {waiting} hasn't vouched. Only the vouch "
+            "already given will count, and the listing won't reopen.",
+            view=ConfirmView(interaction.user.id, action, yes="Yes, complete it"),
+            ephemeral=True,
+        )
+
+    async def _resolve(self, interaction: discord.Interaction, ticket_id: int) -> None:
+        await interaction.response.edit_message(content="Working…", view=None)
+        if not is_staff_or_admin(interaction):  # the role may have changed since the prompt
+            await interaction.edit_original_response(content="You don't have permission to do this.")
+            return
+        outcome = await self.db.resolve_ticket(ticket_id)
+        if outcome == "completed":
+            await interaction.edit_original_response(content="Trade marked complete.")
+            await self.finish_completion(ticket_id, resolved_by=interaction.user.id)
+        elif outcome == "no_vouches":
+            await interaction.edit_original_response(
+                content="Nobody has vouched, so there's nothing to resolve. Cancel the trade instead."
+            )
+        else:
+            await interaction.edit_original_response(content="This ticket was already ended.")
 
     async def on_call_staff(self, interaction: discord.Interaction, ticket) -> None:
         wait = await self.db.acquire_cooldown(
@@ -531,8 +814,9 @@ class Tickets(commands.Cog):
             )
             ticket = await self.db.get_ticket(ticket_id)
         channel = self.ticket_channel(ticket)
-        # Completed trades get their transcript at completion time (Stage 5).
-        if channel is not None and ticket["status"] != "COMPLETED":
+        # A completed trade already has its transcript from completion time. If saving it
+        # failed back then, this tries again before the channel is deleted.
+        if channel is not None and not ticket["transcript_saved"]:
             if not await self.save_transcript(ticket, channel):
                 await interaction.edit_original_response(
                     content="I couldn't save the transcript to the log channel, so I left the "
@@ -658,6 +942,13 @@ class Tickets(commands.Cog):
             return 0
         if not exists:
             await self._channel_gone(ticket)
+            return 1
+        if ticket["status"] == "COMPLETED":
+            # The bot may have stopped right after the trade completed, before the post,
+            # the ticket message and the transcript were done. Do those again.
+            if ticket["transcript_saved"]:
+                return 0
+            await self.finish_completion(ticket["id"], announce=False)
             return 1
         if ticket["status"] != "ACTIVE":
             return 0
