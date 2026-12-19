@@ -19,7 +19,8 @@ from datetime import datetime, timezone
 import discord
 from discord.ext import commands
 
-from cogs.admin import BANNER_SETTING, CREATE_TRADE_CUSTOM_ID, EMBED_COLOR
+import branding
+from cogs.admin import BANNER_SETTING, CREATE_TRADE_CUSTOM_ID, EMBED_COLOR, NOT_SET_UP
 from database import PostRefused
 
 log = logging.getLogger("bread.trades")
@@ -44,6 +45,13 @@ STATUS_LABELS = {
     "COMPLETED": "✅ Completed",
     "DELETED": "🗑️ Deleted",
     "EXPIRED": "⌛ Expired",
+}
+STATUS_BLURBS = {
+    "OPEN": "Press **Accept** to start a private trade ticket.",
+    "IN_TICKET": "Someone accepted this trade. It's in a private ticket now.",
+    "COMPLETED": "This trade was completed. 🎉",
+    "DELETED": "The poster removed this listing.",
+    "EXPIRED": "This listing ran out of time.",
 }
 STATUS_COLORS = {
     "OPEN": EMBED_COLOR,
@@ -114,13 +122,18 @@ def format_items(items: Sequence[Mapping]) -> str:
     budget = (FIELD_LIMIT - (len(items) - 1)) // len(items)
     lines = []
     for item in items:
-        prefix = f"• {item['quantity']:,}× "
+        prefix = f"▸ **{item['quantity']:,}×** "
         name = safe(item["name"])
         room = budget - len(prefix)
         if len(name) > room:
             name = name[: room - 1].rstrip() + "…"
         lines.append(prefix + name)
     return "\n".join(lines)
+
+
+def quote(text: str) -> str:
+    """Show text as a quote block inside an embed field."""
+    return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
 
 
 def build_trade_embed(
@@ -131,29 +144,37 @@ def build_trade_embed(
     vouches: int,
     banner: str | None,
 ) -> discord.Embed:
+    """A trade post. banner is an image URL (the server's own, or attachment://...)."""
     status = trade["status"]
-    title = f"Trade #{trade['id']}" if trade["id"] else "Trade preview"
+    title = f"🍞 Trade #{trade['id']}" if trade["id"] else "🍞 Trade preview"
     embed = discord.Embed(
         title=title,
+        description=f"**{STATUS_LABELS.get(status, status)}** · {STATUS_BLURBS.get(status, '')}\n\u200b",
         color=STATUS_COLORS.get(status, EMBED_COLOR),
         timestamp=datetime.fromtimestamp(trade["created_at"], tz=timezone.utc),
     )
     if poster is not None:
-        embed.set_author(name=poster.display_name, icon_url=poster.display_avatar.url)
+        embed.set_author(name=f"{poster.display_name} is trading", icon_url=poster.display_avatar.url)
     offer = sorted((i for i in items if i["side"] == "OFFER"), key=lambda i: i["position"])
     request = sorted((i for i in items if i["side"] == "REQUEST"), key=lambda i: i["position"])
     embed.add_field(name="🎁 Offering", value=format_items(offer), inline=True)
-    embed.add_field(name="🔎 Requesting", value=format_items(request), inline=True)
+    embed.add_field(name="🔎 Wants in return", value=format_items(request), inline=True)
     if trade["note"]:
         embed.add_field(
-            name="📝 Note", value=discord.utils.escape_mentions(trade["note"]), inline=False
+            name="📝 Note",
+            value=quote(discord.utils.escape_mentions(trade["note"])),
+            inline=False,
         )
-    embed.add_field(name="Poster", value=f"<@{trade['poster_id']}>", inline=True)
-    embed.add_field(name="Vouches", value=f"⭐ {vouches}", inline=True)
-    embed.add_field(name="Status", value=STATUS_LABELS.get(status, status), inline=True)
-    embed.add_field(name="Expires", value=f"<t:{trade['expires_at']}:R>", inline=True)
+    embed.add_field(name="👤 Trader", value=f"<@{trade['poster_id']}>", inline=True)
+    embed.add_field(
+        name="⭐ Reputation",
+        value=f"{vouches} vouch{'' if vouches == 1 else 'es'}",
+        inline=True,
+    )
+    embed.add_field(name="⏳ Expires", value=f"<t:{trade['expires_at']}:R>", inline=True)
     if banner:
         embed.set_image(url=banner)
+    embed.set_footer(text=f"{branding.FOOTER} · Trade #{trade['id']}" if trade["id"] else branding.FOOTER)
     return embed
 
 
@@ -191,9 +212,7 @@ def friendly_errors(callback):
 
 
 def in_guild(interaction: discord.Interaction) -> bool:
-    return interaction.guild_id == interaction.client.config.guild_id and isinstance(
-        interaction.user, discord.Member
-    )
+    return interaction.guild_id is not None and isinstance(interaction.user, discord.Member)
 
 
 # ---------------------------------------------------------------- persistent buttons
@@ -521,7 +540,7 @@ class TradeBuilder(discord.ui.View):
     async def render(self) -> discord.Embed:
         self.clear_items()
         if self.mode == "preview":
-            banner = await self.db.get_setting(self.guild_id, BANNER_SETTING)
+            banner = (await self.db.get_setting(self.guild_id, BANNER_SETTING)) or None
             vouches = await self.db.vouch_count(self.guild_id, self.user.id)
             self._preview_buttons()
             return self.preview_embed(banner, vouches)
@@ -794,15 +813,24 @@ class Trades(commands.Cog):
         view.add_item(DeleteButton(trade_id))
         return view
 
-    async def trade_embed(self, trade: Mapping, items: Sequence[Mapping]) -> discord.Embed:
+    async def custom_banner(self, guild_id: int) -> str | None:
+        """The server's own banner URL from /setup banner, or None for Bread's banners."""
+        return (await self.db.get_setting(guild_id, BANNER_SETTING)) or None
+
+    async def trade_embed(
+        self, trade: Mapping, items: Sequence[Mapping], banner_name: str = branding.TRADE_BANNER
+    ) -> discord.Embed:
+        """The embed for a trade. Whoever sends it must attach the banner file (see
+        branding.banner_files) when the server has no custom banner."""
         guild = self.bot.get_guild(trade["guild_id"])
         poster = guild.get_member(trade["poster_id"]) if guild else None
+        custom = await self.custom_banner(trade["guild_id"])
         return build_trade_embed(
             trade,
             items,
             poster=poster,
             vouches=await self.db.vouch_count(trade["guild_id"], trade["poster_id"]),
-            banner=await self.db.get_setting(trade["guild_id"], BANNER_SETTING),
+            banner=branding.banner_ref(banner_name, custom),
         )
 
     def _post_message(self, trade: Mapping) -> discord.PartialMessage | None:
@@ -845,14 +873,18 @@ class Trades(commands.Cog):
 
     async def publish(self, builder: TradeBuilder) -> tuple[bool, str]:
         """Post the builder's trade. Returns (True, jump_url) or (False, user-facing reason)."""
-        config = self.bot.config
-        guild = self.bot.get_guild(config.guild_id)
-        channel = guild.get_channel(config.trade_channel_id) if guild else None
+        settings = self.bot.settings_for(builder.guild_id)
+        guild = self.bot.get_guild(builder.guild_id)
+        channel = guild.get_channel(settings.trade_channel_id) if guild and settings else None
         if not isinstance(channel, discord.TextChannel):
-            log.error("TRADE_CHANNEL_ID %s is not a text channel I can see", config.trade_channel_id)
-            return False, "I can't find the trade channel. Please tell staff."
+            log.error("Guild %s has no usable trade channel", builder.guild_id)
+            return False, (
+                "I can't find the trade channel. Please tell staff to run `/setup start` again."
+            )
         perms = channel.permissions_for(guild.me)
-        if not (perms.view_channel and perms.send_messages and perms.embed_links):
+        if not (
+            perms.view_channel and perms.send_messages and perms.embed_links and perms.attach_files
+        ):
             log.error("Missing send/embed permissions in the trade channel")
             return False, "I can't post in the trade channel right now. Please tell staff."
 
@@ -877,7 +909,13 @@ class Trades(commands.Cog):
         embed = await self.trade_embed(trade, await self.db.get_trade_items(trade_id))
         view = self.post_view(trade_id)
         try:
-            message = await channel.send(embed=embed, view=view)
+            message = await channel.send(
+                embed=embed,
+                view=view,
+                files=branding.banner_files(
+                    branding.TRADE_BANNER, await self.custom_banner(builder.guild_id)
+                ),
+            )
         except discord.HTTPException:
             log.error("Could not send post for trade %s", trade_id, exc_info=True)
             # Don't make the user wait out a cooldown for a post that never appeared.
@@ -903,8 +941,6 @@ class Trades(commands.Cog):
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
         """A poster who leaves takes their open listings with them."""
-        if member.guild.id != self.bot.config.guild_id:
-            return
         for trade in await self.db.open_trades_by_poster(member.guild.id, member.id):
             if await self.db.transition_trade(trade["id"], "OPEN", "DELETED"):
                 await self.remove_post(trade["id"])
@@ -925,6 +961,9 @@ class Trades(commands.Cog):
     async def start_builder(self, interaction: discord.Interaction) -> None:
         if not in_guild(interaction):
             await tell(interaction, "You can only trade inside the server.")
+            return
+        if self.bot.settings_for(interaction.guild_id) is None:
+            await tell(interaction, NOT_SET_UP)
             return
         problem = await self.posting_problem(interaction.guild_id, interaction.user.id)
         if problem:

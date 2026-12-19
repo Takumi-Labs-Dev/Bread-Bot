@@ -1,5 +1,6 @@
 """Item catalog and /setup commands. Admins and the staff role only."""
 
+import asyncio
 import logging
 import sqlite3
 from collections.abc import Sequence
@@ -9,31 +10,51 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+import branding
+from config import GuildSettings
+
 log = logging.getLogger("bread.admin")
 
 # The Create Trade button's custom_id. The handler lives in cogs/trades.py.
 CREATE_TRADE_CUSTOM_ID = "bread:create_trade"
 BANNER_SETTING = "banner_url"
+PANEL_MESSAGE_SETTING = "panel_message_id"
 
 MAX_NAME_LENGTH = 100
 MAX_IMPORT_BYTES = 1_000_000
 MAX_IMPORT_LINES = 10_000
 MAX_ERRORS_SHOWN = 10
 PAGE_SIZE = 15
-EMBED_COLOR = discord.Color(0xD9A05B)
+EMBED_COLOR = branding.COLOR
 
 
 def is_staff_or_admin(interaction: discord.Interaction) -> bool:
-    config = interaction.client.config
+    """Server administrators, plus members with this server's staff role once it's set up."""
     user = interaction.user
-    if interaction.guild_id != config.guild_id or not isinstance(user, discord.Member):
+    if interaction.guild_id is None or not isinstance(user, discord.Member):
         return False
-    return user.guild_permissions.administrator or any(
-        role.id == config.staff_role_id for role in user.roles
-    )
+    if user.guild_permissions.administrator:
+        return True
+    settings = interaction.client.settings_for(interaction.guild_id)
+    return settings is not None and any(role.id == settings.staff_role_id for role in user.roles)
+
+
+def is_server_manager(interaction: discord.Interaction) -> bool:
+    """Who may run /setup start: administrators and anyone with Manage Server."""
+    user = interaction.user
+    if interaction.guild_id is None or not isinstance(user, discord.Member):
+        return False
+    perms = user.guild_permissions
+    return perms.administrator or perms.manage_guild
+
+
+NOT_SET_UP = (
+    "Bread isn't set up in this server yet. An administrator needs to run **`/setup start`**."
+)
 
 
 staff_only = app_commands.check(is_staff_or_admin)
+manager_only = app_commands.check(is_server_manager)
 
 
 def clean_name(raw: str) -> str:
@@ -215,12 +236,13 @@ class Admin(commands.Cog):
         name="item", description="Manage the item catalog (staff only)", guild_only=True
     )
     setup_group = app_commands.Group(
-        name="setup", description="Set up Bread (staff only)", guild_only=True
+        name="setup", description="Set up and manage Bread", guild_only=True
     )
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.db = bot.db
+        self._setup_locks: dict[int, asyncio.Lock] = {}
 
     @item_group.command(name="add", description="Add a category, subcategory or item")
     @app_commands.describe(
@@ -428,15 +450,354 @@ class Admin(commands.Cog):
                 lines.append(f"...and {len(errors) - MAX_ERRORS_SHOWN} more.")
         await interaction.followup.send("\n".join(lines), ephemeral=True)
 
-    @setup_group.command(name="panel", description="Post the Create Trade panel")
+    # -- /setup start: builds everything
+
+    @setup_group.command(
+        name="start", description="Build Bread's categories, channels and staff role"
+    )
+    @app_commands.describe(
+        staff_role="An existing role to use as staff. Leave empty and Bread creates one."
+    )
+    @manager_only
+    async def start(
+        self, interaction: discord.Interaction, staff_role: discord.Role | None = None
+    ) -> None:
+        guild = interaction.guild
+        lock = self._setup_locks.setdefault(guild.id, asyncio.Lock())
+        if lock.locked():
+            await interaction.response.send_message(
+                "Setup is already running. Give it a moment.", ephemeral=True
+            )
+            return
+        async with lock:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await self._run_setup(interaction, guild, staff_role)
+
+    async def _remembered(self, guild: discord.Guild, key: str, kind: type):
+        """The channel or role saved under key, if it still exists. Renames don't matter."""
+        raw = await self.db.get_setting(guild.id, key)
+        if not raw or not raw.isdecimal():
+            return None
+        found = guild.get_role(int(raw)) if kind is discord.Role else guild.get_channel(int(raw))
+        return found if isinstance(found, kind) else None
+
+    async def _remember(self, guild: discord.Guild, key: str, obj) -> None:
+        """Save progress as we go, so a setup that fails halfway resumes where it stopped."""
+        await self.db.set_setting(guild.id, key, str(obj.id))
+
+    async def _run_setup(
+        self, interaction: discord.Interaction, guild: discord.Guild, chosen_role: discord.Role | None
+    ) -> None:
+        me = guild.me
+        perms = me.guild_permissions
+        missing = [
+            label
+            for label, ok in (
+                ("Manage Channels", perms.manage_channels),
+                ("Manage Roles", perms.manage_roles),
+                ("View Channels", perms.view_channel),
+                ("Send Messages", perms.send_messages),
+                ("Embed Links", perms.embed_links),
+                ("Attach Files", perms.attach_files),
+                ("Read Message History", perms.read_message_history),
+            )
+            if not ok
+        ]
+        if missing:
+            await interaction.followup.send(
+                "I can't build the setup yet. I'm missing these permissions: "
+                + ", ".join(f"**{m}**" for m in missing)
+                + ". Re-invite me with the full permissions, or grant them to my role, "
+                "then run `/setup start` again.",
+                ephemeral=True,
+            )
+            return
+
+        created: list[str] = []
+        reused: list[str] = []
+
+        async def get_or_make(key, kind, label, make):
+            found = await self._remembered(guild, key, kind)
+            if found is not None:
+                reused.append(label)
+                return found
+            obj = await make()
+            await self._remember(guild, key, obj)
+            created.append(label)
+            return obj
+
+        bot_access = discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            embed_links=True,
+            attach_files=True,
+            read_message_history=True,
+            manage_channels=True,
+        )
+        read_only = discord.PermissionOverwrite(
+            view_channel=True,
+            read_message_history=True,
+            send_messages=False,
+            add_reactions=False,
+            create_public_threads=False,
+            create_private_threads=False,
+            send_messages_in_threads=False,
+        )
+
+        try:
+            if chosen_role is not None:
+                if chosen_role.is_default() or chosen_role.managed:
+                    await interaction.followup.send(
+                        "Pick a normal role for staff, not @everyone or a bot's role.",
+                        ephemeral=True,
+                    )
+                    return
+                staff = chosen_role
+                await self._remember(guild, "staff_role_id", staff)
+                reused.append(f"Staff role: {staff.mention}")
+            else:
+                staff = await get_or_make(
+                    "staff_role_id",
+                    discord.Role,
+                    "Staff role",
+                    lambda: guild.create_role(
+                        name="Bread Staff",
+                        colour=EMBED_COLOR,
+                        mentionable=True,
+                        reason="Bread setup: staff role",
+                    ),
+                )
+
+            trade_category = await get_or_make(
+                "trade_category_id",
+                discord.CategoryChannel,
+                "Category A",
+                lambda: guild.create_category(
+                    "🍞 Trading",
+                    overwrites={guild.default_role: read_only, me: bot_access},
+                    reason="Bread setup: trading category",
+                ),
+            )
+            panel_channel = await get_or_make(
+                "panel_channel_id",
+                discord.TextChannel,
+                "Trade panel channel",
+                lambda: guild.create_text_channel(
+                    "trade-panel",
+                    category=trade_category,
+                    topic="Press Create Trade to post a listing.",
+                    overwrites={guild.default_role: read_only, me: bot_access},
+                    reason="Bread setup: trade panel",
+                ),
+            )
+            trade_channel = await get_or_make(
+                "trade_channel_id",
+                discord.TextChannel,
+                "Trade channel",
+                lambda: guild.create_text_channel(
+                    "trades",
+                    category=trade_category,
+                    topic="Live trade listings. Press Accept on one to open a private ticket.",
+                    overwrites={guild.default_role: read_only, me: bot_access},
+                    reason="Bread setup: trade listings",
+                ),
+            )
+            private = discord.PermissionOverwrite(view_channel=False)
+            staff_access = discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                attach_files=True,
+                embed_links=True,
+            )
+            ticket_category = await get_or_make(
+                "ticket_category_id",
+                discord.CategoryChannel,
+                "Category B",
+                lambda: guild.create_category(
+                    "🎫 Trade Tickets",
+                    overwrites={guild.default_role: private, staff: staff_access, me: bot_access},
+                    reason="Bread setup: ticket category",
+                ),
+            )
+            log_channel = await get_or_make(
+                "log_channel_id",
+                discord.TextChannel,
+                "Log channel",
+                lambda: guild.create_text_channel(
+                    "bread-logs",
+                    category=ticket_category,
+                    topic="Transcripts, reports and bans. Staff only.",
+                    overwrites={guild.default_role: private, staff: staff_access, me: bot_access},
+                    reason="Bread setup: staff log",
+                ),
+            )
+        except discord.Forbidden:
+            log.warning("Setup forbidden in guild %s", guild.id, exc_info=True)
+            await interaction.followup.send(
+                "Discord refused one of my requests. Make sure my role has **Manage Channels** "
+                "and **Manage Roles**, then run `/setup start` again. I'll pick up where I stopped.",
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException:
+            log.warning("Setup failed in guild %s", guild.id, exc_info=True)
+            await interaction.followup.send(
+                "Discord returned an error while I was building. Run `/setup start` again, "
+                "I'll pick up where I stopped.",
+                ephemeral=True,
+            )
+            return
+
+        settings = GuildSettings(
+            guild_id=guild.id,
+            trade_category_id=trade_category.id,
+            panel_channel_id=panel_channel.id,
+            trade_channel_id=trade_channel.id,
+            ticket_category_id=ticket_category.id,
+            staff_role_id=staff.id,
+            log_channel_id=log_channel.id,
+        )
+        await self.bot.save_settings(settings)
+
+        panel_link = await self._post_panel(guild, settings)
+
+        done = discord.Embed(
+            title="🍞 Bread is ready",
+            description=(
+                "Everything is built and saved. You can **rename or move** any channel or "
+                "category, Bread keeps track of them by ID."
+            ),
+            color=EMBED_COLOR,
+        )
+        done.add_field(
+            name="🏷️ Category A · trading",
+            value=f"{trade_category.mention}\n{panel_channel.mention} · panel\n{trade_channel.mention} · listings",
+            inline=True,
+        )
+        done.add_field(
+            name="🎫 Category B · tickets",
+            value=f"{ticket_category.mention}\n{log_channel.mention} · staff log",
+            inline=True,
+        )
+        done.add_field(name="🛡️ Staff role", value=staff.mention, inline=True)
+        if created or reused:
+            done.add_field(
+                name="This run",
+                value="\n".join(
+                    [f"✅ Created: {', '.join(created)}" if created else ""]
+                    + [f"♻️ Kept: {', '.join(reused)}" if reused else ""]
+                ).strip(),
+                inline=False,
+            )
+        done.add_field(
+            name="Next steps",
+            value=(
+                f"1. Give {staff.mention} to your moderators.\n"
+                "2. Fill the catalog with `/item add` or `/item import`.\n"
+                + (f"3. Your panel is live: {panel_link}" if panel_link else
+                   "3. I couldn't post the panel. Run `/setup panel`.")
+            ),
+            inline=False,
+        )
+        done.set_footer(text=branding.FOOTER)
+        await interaction.followup.send(embed=done, ephemeral=True)
+
+    # -- the panel
+
+    def panel_embed(self, guild: discord.Guild, settings: GuildSettings, banner: str | None):
+        embed = discord.Embed(
+            title="🍞 Bread Trading Hub",
+            description=(
+                "Swap items safely with other members. Every trade happens in a "
+                "**private ticket**, and every trader builds a **reputation**.\n\u200b"
+            ),
+            color=EMBED_COLOR,
+        )
+        embed.add_field(
+            name="📋 How it works",
+            value=(
+                "**1 ·** Press **Create Trade** and pick what you offer and what you want.\n"
+                f"**2 ·** Your listing appears in <#{settings.trade_channel_id}>.\n"
+                "**3 ·** Someone presses **Accept** and a private ticket opens.\n"
+                "**4 ·** Make the exchange, then **vouch** for each other."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="🛡️ Stay safe",
+            value="Trade only inside your ticket.\nPress **Call Staff** if anything feels off.",
+            inline=True,
+        )
+        embed.add_field(
+            name="📜 Limits",
+            value="5 active listings each\nListings last 7 days",
+            inline=True,
+        )
+        embed.add_field(
+            name="⭐ Reputation",
+            value="Check anyone with `/profile`\nSee the best with `/leaderboard`",
+            inline=True,
+        )
+        embed.set_image(url=branding.banner_ref(branding.PANEL_BANNER, banner))
+        if self.bot.user is not None:
+            embed.set_thumbnail(url=self.bot.user.display_avatar.url)
+        embed.set_footer(text=f"{branding.FOOTER} · Press the button below to start")
+        return embed
+
+    async def _post_panel(self, guild: discord.Guild, settings: GuildSettings) -> str | None:
+        """Post (or replace) the Create Trade panel. Returns its link, or None on failure."""
+        channel = guild.get_channel(settings.panel_channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            return None
+        perms = channel.permissions_for(guild.me)
+        if not (perms.view_channel and perms.send_messages and perms.embed_links and perms.attach_files):
+            return None
+        banner = await self.db.get_setting(guild.id, BANNER_SETTING)
+        view = discord.ui.View(timeout=None)
+        view.add_item(
+            discord.ui.Button(
+                label="Create Trade",
+                emoji="🍞",
+                style=discord.ButtonStyle.success,
+                custom_id=CREATE_TRADE_CUSTOM_ID,
+            )
+        )
+        try:
+            message = await channel.send(
+                embed=self.panel_embed(guild, settings, banner),
+                view=view,
+                files=branding.banner_files(branding.PANEL_BANNER, banner),
+            )
+        except discord.HTTPException:
+            log.warning("Could not post the panel in guild %s", guild.id, exc_info=True)
+            return None
+        finally:
+            # Clicks are routed by custom_id in cogs/trades.py, so don't track this view.
+            view.stop()
+        # Replace the previous panel so there is only ever one.
+        old_id = await self.db.get_setting(guild.id, PANEL_MESSAGE_SETTING)
+        if old_id and old_id.isdecimal() and int(old_id) != message.id:
+            try:
+                await channel.get_partial_message(int(old_id)).delete()
+            except discord.HTTPException:
+                pass
+        await self.db.set_setting(guild.id, PANEL_MESSAGE_SETTING, str(message.id))
+        return message.jump_url
+
+    @setup_group.command(name="panel", description="Post the Create Trade panel again")
     @staff_only
     async def panel(self, interaction: discord.Interaction) -> None:
+        settings = self.bot.settings_for(interaction.guild_id)
+        if settings is None:
+            await interaction.response.send_message(NOT_SET_UP, ephemeral=True)
+            return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        channel_id = self.bot.config.trade_channel_id
-        channel = interaction.guild.get_channel(channel_id)
+        channel = interaction.guild.get_channel(settings.panel_channel_id)
         if not isinstance(channel, discord.TextChannel):
             await interaction.followup.send(
-                "I can't find the trade channel. Check TRADE_CHANNEL_ID in .env.", ephemeral=True
+                "I can't find the panel channel any more. Run **`/setup start`** and I'll rebuild it.",
+                ephemeral=True,
             )
             return
         perms = channel.permissions_for(interaction.guild.me)
@@ -444,6 +805,7 @@ class Admin(commands.Cog):
             "View Channel": perms.view_channel,
             "Send Messages": perms.send_messages,
             "Embed Links": perms.embed_links,
+            "Attach Files": perms.attach_files,
         }
         missing = [name for name, allowed in needed.items() if not allowed]
         if missing:
@@ -452,33 +814,29 @@ class Admin(commands.Cog):
                 ephemeral=True,
             )
             return
-
-        embed = discord.Embed(
-            title="🍞 Bread Trading",
-            description="Got something to trade? Press **Create Trade** to post a listing.",
-            color=EMBED_COLOR,
-        )
-        banner = await self.db.get_setting(interaction.guild_id, BANNER_SETTING)
-        if banner:
-            embed.set_image(url=banner)
-        view = discord.ui.View(timeout=None)
-        view.add_item(
-            discord.ui.Button(
-                label="Create Trade",
-                style=discord.ButtonStyle.success,
-                custom_id=CREATE_TRADE_CUSTOM_ID,
+        link = await self._post_panel(interaction.guild, settings)
+        if link is None:
+            await interaction.followup.send(
+                "I couldn't post the panel. Please try again.", ephemeral=True
             )
-        )
-        message = await channel.send(embed=embed, view=view)
-        # Clicks are routed by custom_id in cogs/trades.py, so don't track this view.
-        view.stop()
-        await interaction.followup.send(f"Panel posted: {message.jump_url}", ephemeral=True)
+            return
+        await interaction.followup.send(f"Panel posted: {link}", ephemeral=True)
 
-    @setup_group.command(name="banner", description="Set the banner image for trade posts")
-    @app_commands.describe(url="A direct link to an image, starting with https://")
+    @setup_group.command(name="banner", description="Use your own banner image for Bread's embeds")
+    @app_commands.describe(
+        url="A direct https:// link to an image, or the word default to go back to Bread's own"
+    )
     @staff_only
     async def banner(self, interaction: discord.Interaction, url: str) -> None:
         url = url.strip()
+        if url.lower() == "default":
+            await self.db.set_setting(interaction.guild_id, BANNER_SETTING, "")
+            await interaction.response.send_message(
+                "Back to Bread's own banners. New posts and panels use them. Run `/setup panel` "
+                "to refresh the panel.",
+                ephemeral=True,
+            )
+            return
         try:
             parsed = urlparse(url)
             valid = (
@@ -496,7 +854,11 @@ class Admin(commands.Cog):
             )
             return
         await self.db.set_setting(interaction.guild_id, BANNER_SETTING, url)
-        message = "Banner saved. If you don't see it below, the link isn't a direct image link."
+        message = (
+            "Banner saved for new posts. Run `/setup panel` to refresh the panel. "
+            "If you don't see it below, the link isn't a direct image link. "
+            "Type `default` to go back to Bread's own banners."
+        )
         if parsed.hostname in {"cdn.discordapp.com", "media.discordapp.net"} and "ex" in parse_qs(
             parsed.query
         ):

@@ -334,6 +334,23 @@ class Database:
             (guild_id, key, value),
         )
 
+    async def all_settings(self) -> dict[int, dict[str, str]]:
+        """Every server's settings, as {guild_id: {key: value}}."""
+        result: dict[int, dict[str, str]] = {}
+        for row in await self.fetchall("SELECT guild_id, key, value FROM settings"):
+            result.setdefault(row["guild_id"], {})[row["key"]] = row["value"]
+        return result
+
+    async def set_settings(self, guild_id: int, values: dict[str, str]) -> None:
+        """Save several settings in one transaction."""
+        async with self.transaction() as conn:
+            for key, value in values.items():
+                await conn.execute(
+                    "INSERT INTO settings (guild_id, key, value) VALUES (?, ?, ?) "
+                    "ON CONFLICT (guild_id, key) DO UPDATE SET value = excluded.value",
+                    (guild_id, key, value),
+                )
+
     async def catalog_get(self, guild_id: int, entry_id: int) -> aiosqlite.Row | None:
         return await self.fetchone(
             "SELECT * FROM catalog WHERE guild_id = ? AND id = ?", (guild_id, entry_id)

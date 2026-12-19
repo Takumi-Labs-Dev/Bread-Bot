@@ -22,7 +22,11 @@ EVE = 106  # has Gold bar on a wishlist, but DMs are closed
 NAME_RE = re.compile(r"^[-_\w]{1,32}$")
 
 
-class E2E(unittest.IsolatedAsyncioTestCase):
+class E2EBase(unittest.IsolatedAsyncioTestCase):
+    """The fake server, its members and the helpers. The tests are in E2E."""
+
+    configured = True  # False: the bot joined, but nobody has run /setup start yet
+
     async def asyncSetUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -32,6 +36,7 @@ class E2E(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(patcher.stop)
         self.expected_errors: list[str] = []
         self.world = World(Path(directory.name))
+        self.world.configured = self.configured
         self.poster = self.world.add_member(POSTER)
         self.accepter = self.world.add_member(ACCEPTER)
         self.outsider = self.world.add_member(OUTSIDER)
@@ -62,7 +67,7 @@ class E2E(unittest.IsolatedAsyncioTestCase):
 
     async def post_panel(self) -> None:
         await self.run_command(self.staff, "setup", "panel")
-        self.panel = self.world.trade_channel.messages[-1]
+        self.panel = self.world.panel_channel.messages[-1]
 
     async def build_trade(
         self, user, *, offer=("Gold bar", "3"), request=("Bread", "5"), note: str | None = None
@@ -83,7 +88,11 @@ class E2E(unittest.IsolatedAsyncioTestCase):
             await w.click(builder, user, "Skip")
         await w.click(builder, user, "Post")
         await w.settle()
-        return w.trade_channel.messages[-1]
+        return self.trade_post_channel().messages[-1]
+
+    def trade_post_channel(self):
+        """Where trade posts land. A server that ran /setup start has its own."""
+        return self.world.trade_channel
 
     async def accept(self, post, user):
         i = await self.world.press(post, "Accept", user)
@@ -113,12 +122,14 @@ class E2E(unittest.IsolatedAsyncioTestCase):
                 found.append((f"DM to {member.id}", text))
         return found
 
+
+class E2E(E2EBase):
     # ------------------------------------------------------------ Discord limits
 
     async def test_slash_commands_exist_and_fit_discord_limits(self) -> None:
         spec = {
             ("item", "add"), ("item", "rename"), ("item", "remove"), ("item", "list"),
-            ("item", "import"), ("setup", "panel"), ("setup", "banner"), ("profile",),
+            ("item", "import"), ("setup", "start"), ("setup", "panel"), ("setup", "banner"), ("profile",),
             ("leaderboard",), ("search",), ("mytrades",), ("wishlist", "add"),
             ("wishlist", "remove"), ("wishlist", "list"), ("report",), ("tradeban",),
             ("tradeunban",), ("stats",),
@@ -164,12 +175,12 @@ class E2E(unittest.IsolatedAsyncioTestCase):
         # The builder, from the panel, then the post.
         post = await self.build_trade(self.poster, note="Cheap! @everyone <@123456789012345678>")
         self.assertEqual(post.custom_ids, ["bread:trade:accept:1", "bread:trade:delete:1"])
-        self.assertEqual(post.embed.title, "Trade #1")
-        self.assertIn("3× Gold bar", post.field("🎁 Offering"))
-        self.assertIn("5× Bread", post.field("🔎 Requesting"))
-        self.assertEqual(post.field("Poster"), f"<@{POSTER}>")
-        self.assertEqual(post.field("Vouches"), "⭐ 0")
-        self.assertEqual(post.field("Status"), "🟢 Open")
+        self.assertEqual(post.embed.title, "🍞 Trade #1")
+        self.assertIn("**3×** Gold bar", post.field("🎁 Offering"))
+        self.assertIn("**5×** Bread", post.field("🔎 Wants in return"))
+        self.assertEqual(post.field("👤 Trader"), f"<@{POSTER}>")
+        self.assertEqual(post.field("⭐ Reputation"), "0 vouches")
+        self.assertIn("🟢 Open", post.embed.description)
         self.assertEqual(post.embed.image.url, "https://example.com/banner.png")
         self.assertIsNotNone(post.embed.timestamp)
         self.assertNotIn("@everyone", post.field("📝 Note"))
@@ -208,7 +219,7 @@ class E2E(unittest.IsolatedAsyncioTestCase):
             ticket_msg.labels, ["Vouch", "Cancel Trade", "Call Staff", "Close Ticket", "Resolve"]
         )
         self.assertEqual(post.custom_ids, [], "an accepted post loses its buttons")
-        self.assertEqual(post.field("Status"), "🟡 In a ticket")
+        self.assertIn("🟡 In a ticket", post.embed.description)
 
         await w.restart()  # ticket buttons must still work
 
@@ -237,7 +248,7 @@ class E2E(unittest.IsolatedAsyncioTestCase):
         trade = await w.db.get_trade(1)
         self.assertEqual(trade["status"], "COMPLETED")
         self.assertIsNotNone(trade["completed_at"])
-        self.assertEqual(post.field("Status"), "✅ Completed")
+        self.assertIn("✅ Completed", post.embed.description)
         self.assertEqual(post.custom_ids, [])
         self.assertEqual(
             [c["disabled"] for row in ticket_msg.payload for c in row["components"]],
@@ -384,7 +395,7 @@ class E2E(unittest.IsolatedAsyncioTestCase):
             post = await self.build_trade(self.poster)
         self.assertEqual((await w.db.get_trade(1))["status"], "IN_TICKET")
         self.assertEqual(post.custom_ids, [], "the post must not keep an Accept button")
-        self.assertEqual(post.field("Status"), "🟡 In a ticket")
+        self.assertIn("🟡 In a ticket", post.embed.description)
 
     # ------------------------------------------------------------ ticket buttons
 
@@ -438,7 +449,7 @@ class E2E(unittest.IsolatedAsyncioTestCase):
         i = await w.press(msg, "Resolve", self.staff)
         await self.confirm(i, self.staff, "Yes", channel)
         self.assertEqual((await w.db.get_trade(1))["status"], "COMPLETED")
-        self.assertEqual(post.field("Status"), "✅ Completed")
+        self.assertIn("✅ Completed", post.embed.description)
 
     async def test_staff_closing_a_live_ticket_reopens_the_trade_and_saves_a_transcript(self) -> None:
         w = self.world
@@ -528,7 +539,7 @@ class E2E(unittest.IsolatedAsyncioTestCase):
         events = w.events
         start = len(events)
         await self.post_panel()
-        self.assertLess(events.index("defer", start), events.index("send:trades", start))
+        self.assertLess(events.index("defer", start), events.index("send:trade-panel", start))
         post = await self.build_trade(self.poster)
         mark = len(events)
         await w.press(post, "Accept", self.accepter)

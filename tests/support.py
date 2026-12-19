@@ -39,7 +39,8 @@ async def make_trade_and_ticket(
 
 
 def make_user(
-    user_id: int, *, staff: bool = False, admin: bool = False, bot: bool = False
+    user_id: int, *, staff: bool = False, admin: bool = False, bot: bool = False,
+    manager: bool = False,
 ) -> MagicMock:
     user = MagicMock(spec=discord.Member)
     user.id = user_id
@@ -48,7 +49,7 @@ def make_user(
     user.display_name = f"user{user_id}"
     user.display_avatar = SimpleNamespace(url=f"https://cdn.example/{user_id}.png")
     user.joined_at = datetime(2026, 1, 2, tzinfo=timezone.utc)
-    user.guild_permissions = SimpleNamespace(administrator=admin)
+    user.guild_permissions = SimpleNamespace(administrator=admin, manage_guild=manager or admin)
     user.roles = [SimpleNamespace(id=STAFF_ROLE_ID)] if staff else []
     user.send = AsyncMock()
     return user
@@ -175,14 +176,17 @@ class FakeBot:
     def __init__(self, db) -> None:
         self.db = db
         self.guild = FakeGuild()
-        self.config = SimpleNamespace(
-            guild_id=GUILD_ID,
-            staff_role_id=STAFF_ROLE_ID,
-            log_channel_id=LOG_CHANNEL_ID,
-            ticket_category_id=0,
-        )
+        self.guild_settings = {
+            GUILD_ID: SimpleNamespace(
+                guild_id=GUILD_ID,
+                staff_role_id=STAFF_ROLE_ID,
+                log_channel_id=LOG_CHANNEL_ID,
+                ticket_category_id=0,
+            )
+        }
         self.trades = SimpleNamespace(
             trade_embed=AsyncMock(side_effect=lambda *a, **k: discord.Embed()),
+            custom_banner=AsyncMock(return_value=None),
             refresh_post=AsyncMock(return_value=True),
             remove_post=AsyncMock(),
         )
@@ -194,6 +198,14 @@ class FakeBot:
         channel = make_channel(channel_id, history_messages)
         self.channels[channel_id] = channel
         return channel
+
+    def settings_for(self, guild_id):
+        return self.guild_settings.get(guild_id)
+
+    def log_channel_for(self, guild_id):
+        settings = self.settings_for(guild_id)
+        channel = self.channels.get(settings.log_channel_id) if settings else None
+        return channel if isinstance(channel, discord.TextChannel) else None
 
     def get_cog(self, name: str):
         return self.trades if name == "Trades" else self.cogs.get(name)

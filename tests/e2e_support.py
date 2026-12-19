@@ -26,10 +26,12 @@ from discord.components import ActionRow as ActionRowComponent
 from discord.utils import MISSING
 
 import bot as bot_module
+from config import GuildSettings
 from database import Database
 from tests.support import GUILD_ID, LOG_CHANNEL_ID, STAFF_ROLE_ID, make_user
 
 TRADE_CHANNEL_ID = 300
+PANEL_CHANNEL_ID = 301
 TICKET_CATEGORY_ID = 400
 BOT_ID = 999
 
@@ -37,6 +39,8 @@ ALL_PERMS = SimpleNamespace(
     view_channel=True,
     send_messages=True,
     embed_links=True,
+    attach_files=True,
+    read_message_history=True,
     manage_channels=True,
     manage_roles=True,
 )
@@ -53,13 +57,23 @@ def forbidden() -> discord.Forbidden:
 # ---------------------------------------------------------------- messages and channels
 
 
+def check_attachment_refs(embeds, attached) -> None:
+    """An embed image of attachment://name only shows if that file is on the message."""
+    for embed in embeds:
+        url = embed.image.url if embed is not None and embed.image else None
+        if url and url.startswith("attachment://") and url[len("attachment://"):] not in attached:
+            raise AssertionError(f"embed shows {url} but the message has only {sorted(attached)}")
+
+
 class FakeMessage:
-    def __init__(self, world, channel, content, embed, view, file, allowed_mentions) -> None:
+    def __init__(self, world, channel, content, embed, view, file, allowed_mentions,
+                 files=()) -> None:
         self.id = next(world.ids)
         self.channel = channel
+        self.files = [f.filename for f in files]
         self.content = content or ""
         self.embeds = [embed] if embed is not None else []
-        self.attachments: list = []
+        self.attachments: list = [SimpleNamespace(filename=name, url=f"https://cdn.test/{name}") for name in self.files]
         self.file = file
         self.allowed_mentions = allowed_mentions
         self.author = world.guild.me
@@ -115,6 +129,7 @@ class FakePartialMessage:
     async def edit(self, *, embed=MISSING, view=MISSING, content=MISSING, **_kwargs) -> None:
         message = self._find()
         if embed is not MISSING:
+            check_attachment_refs([embed], message.files)
             message.embeds = [embed] if embed is not None else []
         if view is not MISSING:
             message.set_view(view)
@@ -138,12 +153,14 @@ def make_text_channel(world, channel_id: int, name: str) -> MagicMock:
     channel.guild = world.guild
     channel.world = world
 
-    async def send(content=None, *, embed=None, view=None, file=None, allowed_mentions=None, **_kw):
+    async def send(content=None, *, embed=None, view=None, file=None, files=(),
+                   allowed_mentions=None, **_kw):
         if channel.deleted:
             raise not_found()
         world.events.append(f"send:{name}")
         await asyncio.sleep(0)
-        message = FakeMessage(world, channel, content, embed, view, file, allowed_mentions)
+        check_attachment_refs([embed], {f.filename for f in files})
+        message = FakeMessage(world, channel, content, embed, view, file, allowed_mentions, files)
         channel.messages.append(message)
         world.sent.append(message)
         if view is not None and not view.is_finished():
@@ -175,6 +192,14 @@ class FakeGuild:
         self.staff_role = MagicMock(spec=discord.Role)
         self.staff_role.id = STAFF_ROLE_ID
         self.me = make_user(BOT_ID, bot=True)
+        self.me.guild_permissions = SimpleNamespace(
+            administrator=False, manage_guild=False, manage_channels=True, manage_roles=True,
+            view_channel=True, send_messages=True, embed_links=True, attach_files=True,
+            read_message_history=True,
+        )
+        self.default_role.is_default = lambda: True
+        self.roles: dict[int, MagicMock] = {STAFF_ROLE_ID: self.staff_role}
+        self.made: list[SimpleNamespace] = []  # roles, categories and channels Bread created
         self.created: list[SimpleNamespace] = []
         self.fail_channel_creation: Exception | None = None
         self.channel_creation_delay = 0.0
@@ -192,7 +217,29 @@ class FakeGuild:
         return self.members[user_id]
 
     def get_role(self, role_id: int):
-        return self.staff_role if role_id == STAFF_ROLE_ID else None
+        return self.roles.get(role_id)
+
+    async def create_role(self, *, name, colour=None, mentionable=False, reason=None):
+        role = MagicMock(spec=discord.Role)
+        role.id = next(self.world.ids)
+        role.name = name
+        role.mention = f"<@&{role.id}>"
+        role.mentionable = mentionable
+        role.managed = False
+        role.is_default = lambda: False
+        self.roles[role.id] = role
+        self.made.append(SimpleNamespace(kind="role", obj=role))
+        return role
+
+    async def create_category(self, name, *, overwrites=None, reason=None):
+        category = MagicMock(spec=discord.CategoryChannel)
+        category.id = next(self.world.ids)
+        category.name = name
+        category.mention = f"<#{category.id}>"
+        category.permissions_for = lambda _member: ALL_PERMS
+        self.world.channels[category.id] = category
+        self.made.append(SimpleNamespace(kind="category", obj=category, overwrites=overwrites))
+        return category
 
     def get_channel(self, channel_id: int):
         return self.world.channels.get(channel_id)
@@ -207,6 +254,9 @@ class FakeGuild:
         self.world.channels[channel.id] = channel
         self.created.append(
             SimpleNamespace(channel=channel, category=category, overwrites=overwrites, topic=topic)
+        )
+        self.made.append(
+            SimpleNamespace(kind="channel", obj=channel, category=category, overwrites=overwrites)
         )
         return channel
 
@@ -341,6 +391,8 @@ class World:
         self.guild = FakeGuild(self)
         self.bot = None
         self.errors = _ErrorLog()
+        self.configured = True
+        self.panel_channel = self.add_channel(PANEL_CHANNEL_ID, "trade-panel")
         self.trade_channel = self.add_channel(TRADE_CHANNEL_ID, "trades")
         self.log_channel = self.add_channel(LOG_CHANNEL_ID, "bread-log")
         self.category = MagicMock(spec=discord.CategoryChannel)
@@ -361,17 +413,19 @@ class World:
     async def start(self) -> None:
         for name in ("discord", "bread"):
             logging.getLogger(name).addHandler(self.errors)
-        config = SimpleNamespace(
-            discord_token="test-token", guild_id=GUILD_ID, trade_category_id=200,
-            trade_channel_id=TRADE_CHANNEL_ID, ticket_category_id=TICKET_CATEGORY_ID,
-            staff_role_id=STAFF_ROLE_ID, log_channel_id=LOG_CHANNEL_ID,
-        )
-        bot = bot_module.Bread(config)
+        bot = bot_module.Bread(SimpleNamespace(discord_token="test-token"))
         # What login() does before anything else: binds the bot to the running loop, which
         # event dispatch needs. (A private hook, but discord.py is pinned.)
         await bot._async_setup_hook()
         bot.db = Database(self.path)
         await bot.db.connect()
+        await bot.load_settings()
+        if self.configured and GUILD_ID not in bot.guild_settings:
+            await bot.save_settings(GuildSettings(
+                guild_id=GUILD_ID, trade_category_id=200, panel_channel_id=PANEL_CHANNEL_ID,
+                trade_channel_id=TRADE_CHANNEL_ID, ticket_category_id=TICKET_CATEGORY_ID,
+                staff_role_id=STAFF_ROLE_ID, log_channel_id=LOG_CHANNEL_ID,
+            ))
         bot.get_guild = lambda guild_id: self.guild if guild_id == GUILD_ID else None
         bot.get_channel = self.channels.get
 

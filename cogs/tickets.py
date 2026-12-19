@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 import discord
 from discord.ext import commands
 
+import branding
 from cogs.admin import is_staff_or_admin
 from cogs.trades import friendly_errors, in_guild, report_error, safe, tell
 from database import MAX_VOUCH_COMMENT
@@ -212,7 +213,7 @@ class Tickets(commands.Cog):
     async def ticket_embed(self, ticket) -> discord.Embed:
         trade = await self.db.get_trade(ticket["trade_id"])
         items = await self.db.get_trade_items(ticket["trade_id"])
-        embed = await self.trades.trade_embed(trade, items)
+        embed = await self.trades.trade_embed(trade, items, branding.TICKET_BANNER)
         if ticket["status"] != "CANCELLED":
             # Who has vouched, never what they said: ratings stay hidden until the trade
             # completes, so nobody can retaliate against a rating they've already seen.
@@ -259,10 +260,10 @@ class Tickets(commands.Cog):
         except discord.HTTPException:
             log.warning("Could not post notice in ticket %s", ticket["id"], exc_info=True)
 
-    async def log_event(self, text: str) -> None:
-        channel = self.bot.get_channel(self.bot.config.log_channel_id)
-        if not isinstance(channel, discord.TextChannel):
-            log.warning("LOG_CHANNEL_ID is not a text channel I can see: %s", text)
+    async def log_event(self, guild_id: int, text: str) -> None:
+        channel = self.bot.log_channel_for(guild_id)
+        if channel is None:
+            log.warning("Guild %s has no log channel I can see: %s", guild_id, text)
             return
         try:
             await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
@@ -298,14 +299,14 @@ class Tickets(commands.Cog):
         await self.update_ticket_message(ticket_id)
         await self.notify(ticket, notice)
         outcome = "the listing is open again" if reopen else "the listing was removed"
-        await self.log_event(f"Trade #{ticket['trade_id']} (ticket {ticket_id}) was cancelled; {outcome}.")
+        await self.log_event(ticket["guild_id"], f"Trade #{ticket['trade_id']} (ticket {ticket_id}) was cancelled; {outcome}.")
         return True
 
     async def save_transcript(self, ticket, channel: discord.TextChannel) -> bool:
         """Upload a text transcript of the channel to the log channel. True on success."""
-        log_channel = self.bot.get_channel(self.bot.config.log_channel_id)
-        if not isinstance(log_channel, discord.TextChannel):
-            log.error("Can't save transcript: LOG_CHANNEL_ID is not a text channel I can see")
+        log_channel = self.bot.log_channel_for(ticket["guild_id"])
+        if log_channel is None:
+            log.error("Can't save transcript: guild %s has no log channel I can see", ticket["guild_id"])
             return False
         lines = [
             f"Trade #{ticket['trade_id']} · ticket {ticket['id']} · status {ticket['status']}",
@@ -318,7 +319,12 @@ class Tickets(commands.Cog):
                 author = " ".join(str(message.author).split())
                 content = (message.content or "").replace("\n", "\n    ")
                 lines.append(f"[{stamp} UTC] {author} ({message.author.id}): {content}")
-                lines.extend(f"    [attachment] {a.url}" for a in message.attachments)
+                # Bread's own banner images are decoration, not part of the conversation.
+                lines.extend(
+                    f"    [attachment] {a.url}"
+                    for a in message.attachments
+                    if a.filename not in branding.BANNERS
+                )
                 lines.extend(
                     f"    [embed] {e.title or e.description or 'embed'}"[:300] for e in message.embeds
                 )
@@ -377,7 +383,7 @@ class Tickets(commands.Cog):
             if announce:
                 how = f"resolved by <@{resolved_by}>" if resolved_by else "both traders vouched"
                 note = "" if saved else " I couldn't save its transcript; closing the ticket will try again."
-                await self.log_event(f"✅ Trade #{ticket['trade_id']} completed ({how}).{note}")
+                await self.log_event(ticket["guild_id"], f"✅ Trade #{ticket['trade_id']} completed ({how}).{note}")
             elif not saved:
                 log.warning("Transcript for completed ticket %s is still not saved", ticket_id)
         finally:
@@ -408,16 +414,17 @@ class Tickets(commands.Cog):
     async def start_ticket(self, interaction: discord.Interaction, trade) -> None:
         """Called by the Accept button (cogs/trades.py) after its own checks."""
         guild = interaction.guild
-        config = self.bot.config
+        settings = self.bot.settings_for(guild.id)
         accepter = interaction.user
         await interaction.response.defer(ephemeral=True)
 
-        category = guild.get_channel(config.ticket_category_id)
-        staff_role = guild.get_role(config.staff_role_id)
+        category = guild.get_channel(settings.ticket_category_id) if settings else None
+        staff_role = guild.get_role(settings.staff_role_id) if settings else None
         if not isinstance(category, discord.CategoryChannel) or staff_role is None:
-            log.error("TICKET_CATEGORY_ID or STAFF_ROLE_ID doesn't match anything in the server")
+            log.error("Guild %s: the ticket category or staff role is missing", guild.id)
             await interaction.followup.send(
-                "Tickets aren't set up correctly. Please tell staff.", ephemeral=True
+                "Tickets aren't set up correctly. Please tell staff to run `/setup start` again.",
+                ephemeral=True,
             )
             return
         perms = category.permissions_for(guild.me)
@@ -491,6 +498,9 @@ class Tickets(commands.Cog):
                     ),
                     embed=await self.ticket_embed(ticket),
                     view=view,
+                    files=branding.banner_files(
+                        branding.TICKET_BANNER, await self.trades.custom_banner(guild.id)
+                    ),
                     allowed_mentions=discord.AllowedMentions(
                         users=[poster, accepter], roles=False, everyone=False
                     ),
@@ -703,7 +713,11 @@ class Tickets(commands.Cog):
                 interaction, f"Staff were already called. You can call again in {wait // 60 + 1} min."
             )
             return
-        role_id = self.bot.config.staff_role_id
+        settings = self.bot.settings_for(ticket["guild_id"])
+        if settings is None:
+            await tell(interaction, "I can't reach staff right now. Please tell them directly.")
+            return
+        role_id = settings.staff_role_id
         await interaction.response.send_message(
             f"🛎️ <@&{role_id}>, {interaction.user.mention} needs help in this ticket.",
             allowed_mentions=discord.AllowedMentions(
@@ -839,10 +853,10 @@ class Tickets(commands.Cog):
             await channel.delete(reason=f"Ticket closed by {interaction.user}")
         except discord.HTTPException:
             log.error("Could not delete ticket channel %s", channel.id, exc_info=True)
-            await self.log_event(
+            await self.log_event(ticket["guild_id"],
                 f"I couldn't delete the channel for trade #{ticket['trade_id']}. Please delete it by hand."
             )
-        await self.log_event(
+        await self.log_event(ticket["guild_id"],
             f"Ticket {ticket_id} for trade #{ticket['trade_id']} was closed by <@{interaction.user.id}>."
         )
 
@@ -850,8 +864,6 @@ class Tickets(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
-        if member.guild.id != self.bot.config.guild_id:
-            return
         for ticket in await self.db.active_tickets_for_user(member.guild.id, member.id):
             await self._trader_left(ticket, member.id)
 
@@ -872,8 +884,6 @@ class Tickets(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
-        if channel.guild.id != self.bot.config.guild_id:
-            return
         ticket = await self.db.get_ticket_by_channel(channel.id)
         if ticket is None or ticket["closed_at"]:
             return  # not a ticket, or a channel the bot itself closed
@@ -886,7 +896,7 @@ class Tickets(commands.Cog):
                 reopen=True,
                 notice="The ticket channel was deleted, so the trade was cancelled.",
             )
-            await self.log_event(
+            await self.log_event(ticket["guild_id"],
                 f"The channel for trade #{ticket['trade_id']} was deleted by hand. "
                 "The trade was cancelled and its listing reopened."
             )
@@ -904,21 +914,20 @@ class Tickets(commands.Cog):
 
     async def reconcile(self) -> None:
         """Repair anything that changed while the bot was offline or crashed mid-accept."""
-        guild = self.bot.get_guild(self.bot.config.guild_id)
-        if guild is None:
-            log.error("Can't reconcile tickets: the bot isn't in guild %s", self.bot.config.guild_id)
-            return
         fixed = 0
-        for ticket in await self.db.unclosed_tickets(guild.id):
-            try:
-                fixed += await self._reconcile_ticket(guild, ticket)
-            except discord.HTTPException:
-                log.warning("Could not check ticket %s; leaving it alone", ticket["id"], exc_info=True)
-        for trade in await self.db.stranded_trades(guild.id):
-            if await self.db.transition_trade(trade["id"], "IN_TICKET", "OPEN"):
-                await self.trades.refresh_post(trade["id"])
-                fixed += 1
-                log.warning("Trade %s was stuck in a ticket with no ticket; reopened", trade["id"])
+        for guild in self.bot.guilds:
+            for ticket in await self.db.unclosed_tickets(guild.id):
+                try:
+                    fixed += await self._reconcile_ticket(guild, ticket)
+                except discord.HTTPException:
+                    log.warning(
+                        "Could not check ticket %s; leaving it alone", ticket["id"], exc_info=True
+                    )
+            for trade in await self.db.stranded_trades(guild.id):
+                if await self.db.transition_trade(trade["id"], "IN_TICKET", "OPEN"):
+                    await self.trades.refresh_post(trade["id"])
+                    fixed += 1
+                    log.warning("Trade %s was stuck in a ticket with no ticket; reopened", trade["id"])
         log.info("Ticket check finished; repaired %d thing(s)", fixed)
 
     async def _channel_status(self, channel_id: int) -> bool | None:
