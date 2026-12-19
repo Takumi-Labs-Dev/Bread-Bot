@@ -62,7 +62,12 @@ Turn on Developer Mode (User Settings > Advanced), then right-click each item an
 | `STAFF_ROLE_ID` | The staff role |
 | `LOG_CHANNEL_ID` | Where transcripts and reports are sent. Keep it staff-only. |
 
-Put them in a `.env` file next to `docker-compose.yml`:
+**On Windows, the easy way:** double-click `setup.bat`. It checks that Docker Desktop is running,
+asks you to paste each value above, writes `.env` for you, then builds and starts the bot.
+Run it again any time to rebuild (choose **K** to keep your saved settings, or **R** to
+re-enter them; the old file is saved as `.env.bak`). Skip to [First use](#4-first-use) afterwards.
+
+Or put them in a `.env` file by hand, next to `docker-compose.yml`:
 
 ```env
 DISCORD_TOKEN=...
@@ -166,6 +171,7 @@ posts and tickets keep working, and checks permissions, Discord size limits and 
 ```
 bot.py            starts the bot, loads cogs, syncs commands to GUILD_ID
 config.py         reads the environment
+setup.bat         Windows helper: asks for the values, writes .env, runs docker compose
 database.py       all SQL (SQLite at data/bot.db)
 cogs/admin.py     catalog and /setup commands
 cogs/trades.py    the builder and trade posts
