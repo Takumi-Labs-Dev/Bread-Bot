@@ -152,7 +152,7 @@ class Fresh(E2EBase):
         post = await self.trade_through_the_new_channels()
 
         self.assertIs(post.channel, self.by_name("trades"))
-        self.assertEqual(post.files, [branding.TRADE_BANNER])
+        self.assertEqual(post.files, [branding.TRADE_BANNER, *branding.ICONS])
         self.assertEqual(post.embed.image.url, f"attachment://{branding.TRADE_BANNER}")
         self.assertEqual((await w.db.get_trade(1))["channel_id"], settings.trade_channel_id)
 
@@ -160,12 +160,24 @@ class Fresh(E2EBase):
         self.assertIn("Ticket created", i.said)
         self.assertIs(w.guild.created[-1].category, self.by_name("🎫 Trade Tickets"))
         ticket_message = channel.messages[0]
-        self.assertEqual(ticket_message.files, [branding.TICKET_BANNER])
+        self.assertEqual(ticket_message.files, [branding.TICKET_BANNER, *branding.ICONS])
         # The trade post was edited (status, buttons) and still shows its banner.
         self.assertEqual(post.embed.image.url, f"attachment://{branding.TRADE_BANNER}")
         self.assertIn("In a ticket", post.embed.description)
         # The ticket's staff access is the role setup created.
         self.assertIn(self.by_name("Bread Staff"), w.guild.created[-1].overwrites)
+
+    async def test_a_completed_trade_switches_its_thumbnail_to_the_vouched_badge(self) -> None:
+        await self.setup_server()
+        post = await self.trade_through_the_new_channels()
+        self.assertEqual(post.embed.thumbnail.url, f"attachment://{branding.TRADE_ICON}")
+        _, channel = await self.accept(post, self.accepter)
+        ticket_message = channel.messages[0]
+        await self.vouch(ticket_message, self.poster, "5", "great")
+        await self.vouch(ticket_message, self.accepter, "5", "great")
+        self.assertEqual(post.embed.thumbnail.url, f"attachment://{branding.VOUCHED_BADGE}")
+        self.assertIn("Completed", post.embed.description)
+        self.assertEqual(ticket_message.embed.thumbnail.url, f"attachment://{branding.VOUCHED_BADGE}")
 
     async def test_renaming_and_moving_channels_changes_nothing(self) -> None:
         w = self.world
@@ -256,16 +268,16 @@ class Fresh(E2EBase):
         await self.run_command(self.admin, "setup", "banner", url=url)
         self.panel = self.by_name("trade-panel").messages[-1]
         post = await self.build_trade(self.poster)
-        self.assertEqual(post.files, [])
+        self.assertEqual(post.files, list(branding.ICONS))
         self.assertEqual(post.embed.image.url, url)
         await self.run_command(self.admin, "setup", "banner", url="default")
         post2 = await self.build_trade(self.accepter)
-        self.assertEqual(post2.files, [branding.TRADE_BANNER])
+        self.assertEqual(post2.files, [branding.TRADE_BANNER, *branding.ICONS])
 
     # -- the artwork
 
     def test_the_bundled_banners_exist_and_are_small_enough_to_attach_to_every_post(self) -> None:
-        for name in branding.BANNERS:
+        for name in branding.DECORATION:
             path = branding.ASSET_DIR / name
             self.assertTrue(path.is_file(), name)
             self.assertLess(path.stat().st_size, 400_000, f"{name} is sent with every post")

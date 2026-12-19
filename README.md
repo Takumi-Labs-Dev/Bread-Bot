@@ -22,8 +22,10 @@ vouch for each other. Built with Python 3.12, discord.py 2.x, aiosqlite and SQLi
 - Posts, the panel and ticket buttons keep working after a restart.
 - **Works in any number of servers.** The token is the only setting. Each server's channels
   are stored by ID, so renaming or moving them changes nothing.
+- **Pixel-art look.** A cozy bakery theme. Trade posts carry a trade-coin icon, and switch to a
+  "vouched" rosette once the trade completes. Both icons are also ready to upload as server emojis.
 - **Embeds with banners.** The panel, every trade post and every ticket have their own banner
-  (drawn by `tools/make_assets.py`). `/setup banner` swaps in your own image.
+  (pixel art drawn by `tools/make_assets.py`). `/setup banner` swaps in your own image.
 
 ## Slash commands
 
@@ -192,7 +194,7 @@ cogs/trades.py    the builder and trade posts
 cogs/tickets.py   tickets, vouching, cancel/resolve/close
 cogs/profiles.py  profiles and leaderboard
 cogs/extras.py    search, wishlists, reports, bans, stats, expiry
-assets/           the panel, trade and ticket banners (sent with the messages), plus the
-                  avatar and bot banner for the Developer Portal
-tools/make_assets.py   redraws everything in assets/ (needs Pillow)
+assets/           the panel, trade and ticket banners and the trade and vouched icons (sent
+                  with the messages), plus the avatar and bot banner for the Developer Portal
+tools/make_assets.py   redraws everything in assets/ (needs only Pillow)
 ```

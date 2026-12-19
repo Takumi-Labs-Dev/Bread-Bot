@@ -60,9 +60,12 @@ def forbidden() -> discord.Forbidden:
 def check_attachment_refs(embeds, attached) -> None:
     """An embed image of attachment://name only shows if that file is on the message."""
     for embed in embeds:
-        url = embed.image.url if embed is not None and embed.image else None
-        if url and url.startswith("attachment://") and url[len("attachment://"):] not in attached:
-            raise AssertionError(f"embed shows {url} but the message has only {sorted(attached)}")
+        if embed is None:
+            continue
+        for part in (embed.image, embed.thumbnail):
+            url = part.url if part else None
+            if url and url.startswith("attachment://") and url[len("attachment://"):] not in attached:
+                raise AssertionError(f"embed shows {url} but the message has only {sorted(attached)}")
 
 
 class FakeMessage:

@@ -143,8 +143,10 @@ def build_trade_embed(
     poster: discord.abc.User | None,
     vouches: int,
     banner: str | None,
+    icons: bool = True,
 ) -> discord.Embed:
-    """A trade post. banner is an image URL (the server's own, or attachment://...)."""
+    """A trade post. banner is an image URL (the server's own, or attachment://...).
+    icons=False leaves out the thumbnail, for places that can't attach the icon files."""
     status = trade["status"]
     title = f"🍞 Trade #{trade['id']}" if trade["id"] else "🍞 Trade preview"
     embed = discord.Embed(
@@ -174,6 +176,8 @@ def build_trade_embed(
     embed.add_field(name="⏳ Expires", value=f"<t:{trade['expires_at']}:R>", inline=True)
     if banner:
         embed.set_image(url=banner)
+    if icons:
+        embed.set_thumbnail(url=branding.icon_ref(status))
     embed.set_footer(text=f"{branding.FOOTER} · Trade #{trade['id']}" if trade["id"] else branding.FOOTER)
     return embed
 
@@ -526,7 +530,7 @@ class TradeBuilder(discord.ui.View):
             for n, i in enumerate(self.items[side])
         ]
         return build_trade_embed(
-            trade, rows, poster=self.user, vouches=vouches, banner=banner
+            trade, rows, poster=self.user, vouches=vouches, banner=banner, icons=False
         )
 
     def _lines(self, side: str) -> str:
@@ -912,7 +916,7 @@ class Trades(commands.Cog):
             message = await channel.send(
                 embed=embed,
                 view=view,
-                files=branding.banner_files(
+                files=branding.message_files(
                     branding.TRADE_BANNER, await self.custom_banner(builder.guild_id)
                 ),
             )
