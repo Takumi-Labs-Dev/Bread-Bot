@@ -4,7 +4,10 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, PropertyMock, patch
+
+import discord
 
 import bot as bot_module
 import config
@@ -73,6 +76,32 @@ class Invite(unittest.TestCase):
         self.assertIn("client_id=123", url)
         self.assertIn("permissions=268553232", url)
         self.assertIn("scope=bot+applications.commands", url)
+
+
+class ExpiredInteraction(unittest.IsolatedAsyncioTestCase):
+    async def test_a_late_answer_is_one_quiet_warning_not_a_traceback(self) -> None:
+        from types import SimpleNamespace
+
+        bot = bot_module.Bread(config.Config(discord_token="t"))
+        late = discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"),
+            {"code": 10062, "message": "Unknown interaction"},
+        )
+        error = discord.app_commands.CommandInvokeError(SimpleNamespace(name="start"), late)
+        interaction = SimpleNamespace(response=SimpleNamespace(is_done=lambda: False, send_message=AsyncMock()))
+        with self.assertLogs("bread", level="WARNING") as logs:
+            await bot.on_app_command_error(interaction, error)
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(logs.records[0].levelname, "WARNING")
+        self.assertIsNone(logs.records[0].exc_info)
+        interaction.response.send_message.assert_not_awaited()
+
+    async def test_other_missing_things_are_still_errors(self) -> None:
+        other = discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"), {"code": 10003, "message": "Unknown Channel"}
+        )
+        self.assertFalse(bot_module.is_expired_interaction(other))
+        self.assertFalse(bot_module.is_expired_interaction(RuntimeError("x")))
 
 
 class BotSettings(unittest.IsolatedAsyncioTestCase):
