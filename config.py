@@ -1,4 +1,9 @@
-"""Configuration for Bread, loaded from environment variables."""
+"""Configuration for Bread.
+
+The only thing Bread needs from the environment is the bot token. Everything that
+belongs to a server (its channels, categories and staff role) is created by
+``/setup start`` and stored per server in the database, see GuildSettings.
+"""
 
 import os
 from dataclasses import dataclass, field
@@ -18,42 +23,45 @@ class ConfigError(RuntimeError):
 @dataclass(frozen=True)
 class Config:
     discord_token: str = field(repr=False)
+
+
+def load_config() -> Config:
+    load_dotenv(BASE_DIR / ".env")
+    token = os.getenv("DISCORD_TOKEN", "").strip()
+    if not token:
+        raise ConfigError("Invalid configuration:\n- DISCORD_TOKEN is missing")
+    return Config(discord_token=token)
+
+
+# The settings table keys that make up a server's setup, in the order /setup start makes them.
+SETTING_KEYS = (
+    "trade_category_id",
+    "panel_channel_id",
+    "trade_channel_id",
+    "ticket_category_id",
+    "staff_role_id",
+    "log_channel_id",
+)
+
+
+@dataclass(frozen=True)
+class GuildSettings:
+    """Where Bread lives in one server. Stored by ID, so renaming or moving a channel
+    never breaks anything."""
+
     guild_id: int
     trade_category_id: int
+    panel_channel_id: int
     trade_channel_id: int
     ticket_category_id: int
     staff_role_id: int
     log_channel_id: int
 
-
-def load_config() -> Config:
-    load_dotenv(BASE_DIR / ".env")
-    errors: list[str] = []
-
-    def read(name: str) -> str:
-        value = os.getenv(name, "").strip()
-        if not value:
-            errors.append(f"{name} is missing")
-        return value
-
-    def read_id(name: str) -> int:
-        value = read(name)
-        if not value:
-            return 0
-        if not (value.isascii() and value.isdecimal()) or int(value) == 0:
-            errors.append(f"{name} must be a numeric Discord ID")
-            return 0
-        return int(value)
-
-    config = Config(
-        discord_token=read("DISCORD_TOKEN"),
-        guild_id=read_id("GUILD_ID"),
-        trade_category_id=read_id("TRADE_CATEGORY_ID"),
-        trade_channel_id=read_id("TRADE_CHANNEL_ID"),
-        ticket_category_id=read_id("TICKET_CATEGORY_ID"),
-        staff_role_id=read_id("STAFF_ROLE_ID"),
-        log_channel_id=read_id("LOG_CHANNEL_ID"),
-    )
-    if errors:
-        raise ConfigError("Invalid configuration:\n- " + "\n- ".join(errors))
-    return config
+    @classmethod
+    def from_values(cls, guild_id: int, values: dict[str, str]) -> "GuildSettings | None":
+        """Build from raw settings rows. None if the server hasn't been fully set up."""
+        try:
+            ids = {key: int(values[key]) for key in SETTING_KEYS}
+        except (KeyError, ValueError):
+            return None
+        return cls(guild_id=guild_id, **ids)

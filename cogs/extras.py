@@ -16,6 +16,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+import branding
 from cogs.admin import EMBED_COLOR, is_staff_or_admin, staff_only
 from cogs.profiles import PagedView, completion_rate, format_rating
 from cogs.trades import MAX_NAME, STATUS_LABELS, clean_item_name, in_guild, safe, tell
@@ -133,11 +134,13 @@ class Extras(commands.Cog):
     async def cog_unload(self) -> None:
         self.expiry_loop.cancel()
 
-    async def _log(self, text: str | None = None, embed: discord.Embed | None = None) -> bool:
-        """Write to the log channel. True if it was delivered."""
-        channel = self.bot.get_channel(self.bot.config.log_channel_id)
-        if not isinstance(channel, discord.TextChannel):
-            log.warning("LOG_CHANNEL_ID is not a text channel I can see")
+    async def _log(
+        self, guild_id: int, text: str | None = None, embed: discord.Embed | None = None
+    ) -> bool:
+        """Write to the server's log channel. True if it was delivered."""
+        channel = self.bot.log_channel_for(guild_id)
+        if channel is None:
+            log.warning("Guild %s has no log channel I can see", guild_id)
             return False
         try:
             await channel.send(text, embed=embed, allowed_mentions=discord.AllowedMentions.none())
@@ -324,8 +327,10 @@ class Extras(commands.Cog):
             return 0
 
         embed = None
+        custom_banner = None
         if self.trades is not None:
             embed = await self.trades.trade_embed(trade, await self.db.get_trade_items(trade_id))
+            custom_banner = await self.trades.custom_banner(trade["guild_id"])
         url = jump_url(trade["guild_id"], trade)
         delivered = 0
         recipients = list(wanted.items())[:MAX_WISHLIST_DMS]
@@ -344,7 +349,14 @@ class Extras(commands.Cog):
                 text += f"\n{url}"
             text += "\n*Stop these with `/wishlist remove`.*"
             try:
-                await member.send(text, embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                # A File can only be sent once, so each DM gets its own copy of the banner.
+                files = branding.message_files(branding.TRADE_BANNER, custom_banner) if embed else []
+                await member.send(
+                    text,
+                    embed=embed,
+                    files=files,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
             except discord.Forbidden:
                 log.info("Wishlist DM skipped: user %s has DMs closed", user_id)
             except discord.HTTPException:
@@ -385,8 +397,8 @@ class Extras(commands.Cog):
         if len(reason) > MAX_REPORT_REASON:
             await tell(interaction, f"Reasons can be at most {MAX_REPORT_REASON} characters.")
             return
-        if not isinstance(self.bot.get_channel(self.bot.config.log_channel_id), discord.TextChannel):
-            log.error("Can't deliver a report: LOG_CHANNEL_ID is not a text channel I can see")
+        if self.bot.log_channel_for(interaction.guild_id) is None:
+            log.error("Can't deliver a report: guild %s has no log channel I can see", interaction.guild_id)
             await tell(interaction, "I can't reach staff right now. Please tell them directly.")
             return
         wait = await self.db.acquire_cooldown(
@@ -405,7 +417,7 @@ class Extras(commands.Cog):
         if interaction.channel_id:
             embed.add_field(name="Sent from", value=f"<#{interaction.channel_id}>", inline=True)
         embed.timestamp = discord.utils.utcnow()
-        if not await self._log(embed=embed):
+        if not await self._log(interaction.guild_id, embed=embed):
             await self.db.clear_cooldown(interaction.guild_id, interaction.user.id, "report")
             await tell(interaction, "I couldn't send your report. Please try again in a moment.")
             return
@@ -413,9 +425,10 @@ class Extras(commands.Cog):
 
     # -- /tradeban and /tradeunban
 
-    def _is_staff_member(self, member: discord.Member) -> bool:
-        return member.guild_permissions.administrator or any(
-            role.id == self.bot.config.staff_role_id for role in member.roles
+    def _is_staff_member(self, guild_id: int, member: discord.Member) -> bool:
+        settings = self.bot.settings_for(guild_id)
+        return member.guild_permissions.administrator or (
+            settings is not None and any(role.id == settings.staff_role_id for role in member.roles)
         )
 
     @app_commands.command(name="tradeban", description="Ban someone from trading (staff only)")
@@ -451,7 +464,7 @@ class Extras(commands.Cog):
             await tell(interaction, "Bots don't trade, so there's nothing to ban.")
             return
         member = interaction.guild.get_member(user.id) if interaction.guild else None
-        if member is not None and self._is_staff_member(member):
+        if member is not None and self._is_staff_member(interaction.guild_id, member):
             await tell(interaction, "That person is staff. Remove their staff role first.")
             return
         reason = " ".join(raw_reason.split())[:MAX_BAN_REASON]
@@ -479,6 +492,7 @@ class Extras(commands.Cog):
             )
         await tell(interaction, message)
         await self._log(
+            guild_id,
             f"🔨 {interaction.user.mention} trade-banned <@{user.id}> ({user.id})"
             + (f": {safe(reason)}" if reason else ".")
         )
@@ -491,7 +505,7 @@ class Extras(commands.Cog):
             await tell(interaction, f"<@{user.id}> isn't banned from trading.")
             return
         await tell(interaction, f"✅ <@{user.id}> can trade again.")
-        await self._log(f"✅ {interaction.user.mention} lifted the trade ban on <@{user.id}> ({user.id}).")
+        await self._log(interaction.guild_id, f"✅ {interaction.user.mention} lifted the trade ban on <@{user.id}> ({user.id}).")
 
     # -- /stats
 

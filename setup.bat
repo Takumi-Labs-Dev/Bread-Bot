@@ -46,57 +46,38 @@ if exist ".env" (
     )
 )
 
-rem ---------- 3. Reminders ----------
-echo Before you continue, make sure that in the Discord Developer Portal
-echo ^(your application, Bot page^) you turned ON both of these:
+rem ---------- 3. The token ----------
+echo In the Discord Developer Portal, open your application, then Bot.
+echo Turn ON both of these under Privileged Gateway Intents:
 echo     - SERVER MEMBERS INTENT
 echo     - MESSAGE CONTENT INTENT
-echo.
-echo To copy IDs: Discord, User Settings, Advanced, turn on Developer Mode.
-echo Then right-click a server, channel, category or role and choose Copy ID.
-echo.
-echo Paste each value and press Enter.
+echo Then press Reset Token and copy the token.
 echo.
 
 :collect
-call :ask DISCORD_TOKEN        "Bot token"                                  token
-call :ask GUILD_ID             "Server ID"                                  id
-call :ask TRADE_CATEGORY_ID    "Trade CATEGORY ID (category A)"             id
-call :ask TRADE_CHANNEL_ID     "Trade CHANNEL ID (channel A, panel and posts)" id
-call :ask TICKET_CATEGORY_ID   "Ticket CATEGORY ID (category B)"            id
-call :ask STAFF_ROLE_ID        "Staff ROLE ID"                              id
-call :ask LOG_CHANNEL_ID       "Log CHANNEL ID (staff only)"                id
-
-rem ---------- 4. Confirm ----------
-set "SHOWN=!DISCORD_TOKEN:~0,6!...!DISCORD_TOKEN:~-4!"
-echo.
-echo ---------------- Summary ----------------
-echo   DISCORD_TOKEN       !SHOWN!
-echo   GUILD_ID            !GUILD_ID!
-echo   TRADE_CATEGORY_ID   !TRADE_CATEGORY_ID!
-echo   TRADE_CHANNEL_ID    !TRADE_CHANNEL_ID!
-echo   TICKET_CATEGORY_ID  !TICKET_CATEGORY_ID!
-echo   STAFF_ROLE_ID       !STAFF_ROLE_ID!
-echo   LOG_CHANNEL_ID      !LOG_CHANNEL_ID!
-echo -----------------------------------------
-choice /c YN /n /m "Is this correct? [Y/N] "
-if errorlevel 2 (
-    echo.
-    echo OK, let's enter them again.
-    echo.
+set "TOKEN="
+set /p "TOKEN=Paste the bot token here: "
+rem trim leading spaces
+for /f "tokens=* delims= " %%a in ("!TOKEN!") do set "TOKEN=%%a"
+rem trim trailing spaces
+:trim
+if defined TOKEN if "!TOKEN:~-1!"==" " (
+    set "TOKEN=!TOKEN:~0,-1!"
+    goto :trim
+)
+if not defined TOKEN (
+    echo     The token cannot be empty.
     goto :collect
 )
-
-rem ---------- 5. Write .env ----------
-> ".env" (
-    echo DISCORD_TOKEN=!DISCORD_TOKEN!
-    echo GUILD_ID=!GUILD_ID!
-    echo TRADE_CATEGORY_ID=!TRADE_CATEGORY_ID!
-    echo TRADE_CHANNEL_ID=!TRADE_CHANNEL_ID!
-    echo TICKET_CATEGORY_ID=!TICKET_CATEGORY_ID!
-    echo STAFF_ROLE_ID=!STAFF_ROLE_ID!
-    echo LOG_CHANNEL_ID=!LOG_CHANNEL_ID!
+echo(!TOKEN!| findstr /r /x "[A-Za-z0-9_-][A-Za-z0-9_-]*\.[A-Za-z0-9_-][A-Za-z0-9_-]*\.[A-Za-z0-9_-][A-Za-z0-9_-]*" >nul
+if errorlevel 1 (
+    echo     That does not look like a bot token ^(three parts separated by dots^).
+    choice /c YN /n /m "    Use it anyway? [Y/N] "
+    if errorlevel 2 goto :collect
 )
+
+rem ---------- 4. Write .env ----------
+> ".env" echo DISCORD_TOKEN=!TOKEN!
 if errorlevel 1 (
     echo [X] Could not write .env in this folder.
     goto :fail
@@ -104,7 +85,7 @@ if errorlevel 1 (
 echo.
 echo [OK] .env written. It stays on this computer and is not committed to git.
 
-rem ---------- 6. Build and start ----------
+rem ---------- 5. Build and start ----------
 :start
 echo.
 if not exist "data" mkdir "data"
@@ -119,7 +100,7 @@ if errorlevel 1 (
 
 echo.
 echo Waiting a few seconds for the bot to log in...
-timeout /t 8 /nobreak >nul
+timeout /t 10 /nobreak >nul
 echo.
 echo ---------- Last log lines ----------
 docker compose logs --tail 25
@@ -137,10 +118,17 @@ if not defined RUNNING (
 
 echo [OK] Bread is running.
 echo.
+echo ==== Add Bread to a server ====
+echo Open this link in your browser:
+docker compose logs 2>nul | findstr /c:"Invite link"
+echo.
+echo Then, in the server, an administrator types:   /setup start
+echo Bread builds the categories, channels and staff role by itself.
+echo.
 echo Useful commands ^(run them in this folder^):
 echo     docker compose logs -f      show the live log
 echo     docker compose down         stop the bot
-echo     setup.bat                   rebuild ^(choose K to keep your settings^)
+echo     setup.bat                   rebuild ^(choose K to keep your token^)
 echo.
 pause
 exit /b 0
@@ -149,40 +137,3 @@ exit /b 0
 echo.
 pause
 exit /b 1
-
-rem ---------------------------------------------------------------
-rem :ask NAME "Prompt text" KIND     KIND is id or token
-rem Sets the variable NAME. Repeats until the value looks right.
-rem ---------------------------------------------------------------
-:ask
-set "ANSWER="
-set /p "ANSWER=%~2: "
-rem trim leading spaces
-for /f "tokens=* delims= " %%a in ("!ANSWER!") do set "ANSWER=%%a"
-rem trim trailing spaces
-:trim
-if defined ANSWER if "!ANSWER:~-1!"==" " (
-    set "ANSWER=!ANSWER:~0,-1!"
-    goto :trim
-)
-if not defined ANSWER (
-    echo     This cannot be empty.
-    goto :ask
-)
-if /i "%~3"=="id" (
-    echo(!ANSWER!| findstr /r /x "[0-9][0-9]*" >nul
-    if errorlevel 1 (
-        echo     An ID is only digits, for example 123456789012345678.
-        goto :ask
-    )
-)
-if /i "%~3"=="token" (
-    echo(!ANSWER!| findstr /r /x "[A-Za-z0-9_-][A-Za-z0-9_-]*\.[A-Za-z0-9_-][A-Za-z0-9_-]*\.[A-Za-z0-9_-][A-Za-z0-9_-]*" >nul
-    if errorlevel 1 (
-        echo     That does not look like a bot token ^(three parts separated by dots^).
-        choice /c YN /n /m "    Use it anyway? [Y/N] "
-        if errorlevel 2 goto :ask
-    )
-)
-set "%~1=!ANSWER!"
-exit /b 0

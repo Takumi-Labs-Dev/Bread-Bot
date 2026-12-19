@@ -1,0 +1,1 @@
+🍞 Bread runs safe, ticket-based trading for your server. Post offers, accept trades in private tickets, and build reputation with vouches, profiles and leaderboards. Add it, run /setup start, and Bread builds everything itself.
