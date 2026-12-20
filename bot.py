@@ -99,9 +99,29 @@ class Bread(commands.Bot):
             await self.load_extension(cog)
             log.info("Loaded %s", cog)
 
+        await self.sync_emoji()
         # Global commands: every server that invites Bread gets them.
         synced = await self.tree.sync()
         log.info("Synced %d global command(s)", len(synced))
+
+    async def sync_emoji(self) -> None:
+        """Upload Bread's pixel emoji as application emoji, which work in every server.
+
+        Anything missing is uploaded; what already exists is reused. On any failure the
+        plain Unicode stand-ins are used, so the bot still looks right, just less cozy."""
+        found: dict[str, str] = {}
+        try:
+            existing = {e.name: e for e in await self.fetch_application_emojis()}
+            for key, path in branding.emoji_files().items():
+                name = f"{branding.EMOJI_PREFIX}{key}"
+                emoji = existing.get(name)
+                if emoji is None:
+                    emoji = await self.create_application_emoji(name=name, image=path.read_bytes())
+                found[key] = str(emoji)
+        except (discord.HTTPException, OSError):
+            log.warning("Could not set up Bread's custom emoji; using plain ones", exc_info=True)
+        branding.use_custom_emoji(found)
+        log.info("Custom emoji ready: %d of %d", len(found), len(branding.FALLBACK_EMOJI))
 
     async def clear_old_guild_commands(self) -> None:
         """Earlier versions synced their commands to a single server. Remove those once per

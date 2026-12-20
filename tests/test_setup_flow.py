@@ -119,7 +119,7 @@ class Fresh(E2EBase):
         self.assertEqual(panel.files, [branding.PANEL_BANNER])
         self.assertEqual(panel.embed.image.url, f"attachment://{branding.PANEL_BANNER}")
         self.assertEqual(panel.labels, ["Create Trade"])
-        self.assertIn("📋 How it works", [f.name for f in panel.embed.fields])
+        self.assertIn("🔄 How it works", [f.name for f in panel.embed.fields])
         self.assertEqual(self.by_name("trades").messages, [])
 
     async def test_setup_by_a_bot_without_permissions_builds_nothing(self) -> None:
@@ -152,7 +152,7 @@ class Fresh(E2EBase):
         post = await self.trade_through_the_new_channels()
 
         self.assertIs(post.channel, self.by_name("trades"))
-        self.assertEqual(post.files, [branding.TRADE_BANNER, *branding.ICONS])
+        self.assertEqual(post.files, [branding.TRADE_BANNER])
         self.assertEqual(post.embed.image.url, f"attachment://{branding.TRADE_BANNER}")
         self.assertEqual((await w.db.get_trade(1))["channel_id"], settings.trade_channel_id)
 
@@ -160,24 +160,46 @@ class Fresh(E2EBase):
         self.assertIn("Ticket created", i.said)
         self.assertIs(w.guild.created[-1].category, self.by_name("🎫 Trade Tickets"))
         ticket_message = channel.messages[0]
-        self.assertEqual(ticket_message.files, [branding.TICKET_BANNER, *branding.ICONS])
+        self.assertEqual(ticket_message.files, [branding.TICKET_BANNER])
         # The trade post was edited (status, buttons) and still shows its banner.
         self.assertEqual(post.embed.image.url, f"attachment://{branding.TRADE_BANNER}")
         self.assertIn("In a ticket", post.embed.description)
         # The ticket's staff access is the role setup created.
         self.assertIn(self.by_name("Bread Staff"), w.guild.created[-1].overwrites)
 
-    async def test_a_completed_trade_switches_its_thumbnail_to_the_vouched_badge(self) -> None:
+    async def test_a_trade_post_is_one_clean_embed_with_nothing_floating_above_it(self) -> None:
         await self.setup_server()
         post = await self.trade_through_the_new_channels()
-        self.assertEqual(post.embed.thumbnail.url, f"attachment://{branding.TRADE_ICON}")
+        self.assertEqual(post.files, [branding.TRADE_BANNER], "only the banner the embed shows")
+        self.assertIsNone(post.embed.thumbnail.url)
         _, channel = await self.accept(post, self.accepter)
         ticket_message = channel.messages[0]
         await self.vouch(ticket_message, self.poster, "5", "great")
         await self.vouch(ticket_message, self.accepter, "5", "great")
-        self.assertEqual(post.embed.thumbnail.url, f"attachment://{branding.VOUCHED_BADGE}")
         self.assertIn("Completed", post.embed.description)
-        self.assertEqual(ticket_message.embed.thumbnail.url, f"attachment://{branding.VOUCHED_BADGE}")
+        self.assertEqual(post.embed.image.url, f"attachment://{branding.TRADE_BANNER}")
+
+    async def test_the_trade_embed_is_a_three_by_two_grid_with_the_note_underneath(self) -> None:
+        await self.setup_server()
+        post = await self.trade_through_the_new_channels()
+        fields = post.embed.fields
+        self.assertEqual([f.inline for f in fields[:6]], [True] * 6)
+        self.assertEqual(
+            [f.name.split(" ", 1)[1] for f in fields[:6]],
+            ["Offering", "Wants in return", "Trader", "Reputation", "Expires", "Listed"],
+        )
+        if len(fields) > 6:
+            self.assertFalse(fields[6].inline)
+            self.assertEqual(len(fields), 7)
+
+    async def test_the_panel_has_three_even_columns_under_the_full_width_steps(self) -> None:
+        await self.setup_server()
+        embed = self.by_name("trade-panel").messages[0].embed
+        steps, *columns = embed.fields
+        self.assertFalse(steps.inline)
+        self.assertEqual(len(columns), 3)
+        self.assertTrue(all(c.inline for c in columns))
+        self.assertEqual({len(c.value.splitlines()) for c in columns}, {3}, "columns stay level")
 
     async def test_renaming_and_moving_channels_changes_nothing(self) -> None:
         w = self.world
@@ -268,16 +290,16 @@ class Fresh(E2EBase):
         await self.run_command(self.admin, "setup", "banner", url=url)
         self.panel = self.by_name("trade-panel").messages[-1]
         post = await self.build_trade(self.poster)
-        self.assertEqual(post.files, list(branding.ICONS))
+        self.assertEqual(post.files, [])
         self.assertEqual(post.embed.image.url, url)
         await self.run_command(self.admin, "setup", "banner", url="default")
         post2 = await self.build_trade(self.accepter)
-        self.assertEqual(post2.files, [branding.TRADE_BANNER, *branding.ICONS])
+        self.assertEqual(post2.files, [branding.TRADE_BANNER])
 
     # -- the artwork
 
     def test_the_bundled_banners_exist_and_are_small_enough_to_attach_to_every_post(self) -> None:
-        for name in branding.DECORATION:
+        for name in branding.BANNERS:
             path = branding.ASSET_DIR / name
             self.assertTrue(path.is_file(), name)
             self.assertLess(path.stat().st_size, 400_000, f"{name} is sent with every post")

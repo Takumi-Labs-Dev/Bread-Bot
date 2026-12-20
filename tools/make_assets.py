@@ -391,6 +391,181 @@ def vouched_badge():
     return img
 
 
+# ---------------------------------------------------------------- emoji sprites (32x32)
+GLASS = (170, 214, 236)
+GLASS_DARK = (96, 150, 196)
+BLUE = (88, 132, 214)
+BLUE_DARK = (52, 84, 160)
+BLUE_LIGHT = (140, 178, 240)
+PAPER = (255, 244, 224)
+PAPER_DARK = (222, 198, 160)
+INKLINE = (150, 104, 70)
+
+
+def canvas32():
+    img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+    return img, ImageDraw.Draw(img)
+
+
+def rgba(c):
+    return tuple(c) + (255,)
+
+
+def gift_icon():
+    img, d = canvas32()
+    d.rectangle((3, 12, 28, 29), fill=rgba(OUTLINE))
+    d.rectangle((4, 13, 27, 28), fill=rgba(PINK_DARK))
+    d.rectangle((4, 13, 27, 26), fill=rgba(PINK))
+    d.rectangle((2, 8, 29, 14), fill=rgba(OUTLINE))
+    d.rectangle((3, 9, 28, 13), fill=rgba(PINK))
+    d.rectangle((3, 9, 28, 9), fill=rgba((255, 160, 176)))
+    d.rectangle((14, 9, 17, 28), fill=rgba(GOLD))  # ribbon
+    d.rectangle((14, 9, 14, 28), fill=rgba(GOLD_HI))
+    d.rectangle((16, 9, 17, 28), fill=rgba(GOLD_DARK))
+    for box in ((8, 2, 15, 8), (16, 2, 23, 8)):  # bow loops
+        d.ellipse(box, fill=rgba(OUTLINE))
+        d.ellipse((box[0] + 1, box[1] + 1, box[2] - 1, box[3] - 1), fill=rgba(GOLD))
+    d.rectangle((13, 5, 18, 9), fill=rgba(OUTLINE))
+    d.rectangle((14, 6, 17, 8), fill=rgba(GOLD_DARK))
+    return img
+
+
+def search_icon():
+    img, d = canvas32()
+    d.polygon([(19, 21), (22, 18), (30, 26), (27, 29)], fill=rgba(OUTLINE))  # handle
+    d.polygon([(20, 21), (22, 19), (28, 25), (26, 27)], fill=rgba(WOOD_LIGHT))
+    d.ellipse((2, 2, 23, 23), fill=rgba(OUTLINE))
+    d.ellipse((4, 4, 21, 21), fill=rgba(GOLD_DARK))
+    d.ellipse((5, 5, 20, 20), fill=rgba(GLASS))
+    d.ellipse((5, 5, 20, 20), outline=rgba(GLASS_DARK))
+    for x, y in ((8, 9), (8, 8), (9, 7), (10, 7), (11, 6)):
+        d.point((x, y), fill=rgba(CREAM))
+    return img
+
+
+def star_icon():
+    import math
+    img, d = canvas32()
+    cx, cy = 16, 17
+    pts = []
+    for i in range(10):
+        r = 15 if i % 2 == 0 else 6.5
+        a = math.pi / 5 * i - math.pi / 2
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    d.polygon(pts, fill=rgba(OUTLINE))
+    inner = []
+    for i in range(10):
+        r = 12.5 if i % 2 == 0 else 5
+        a = math.pi / 5 * i - math.pi / 2
+        inner.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    d.polygon(inner, fill=rgba(GOLD))
+    for x, y in ((14, 9), (15, 8), (14, 12), (13, 13), (10, 15), (11, 15)):
+        d.point((x, y), fill=rgba(GOLD_HI))
+    return img
+
+
+def hourglass_icon():
+    img, d = canvas32()
+    d.polygon([(7, 5), (24, 5), (24, 7), (17, 16), (24, 25), (24, 27), (7, 27), (7, 25), (14, 16), (7, 7)], fill=rgba(OUTLINE))
+    d.polygon([(9, 7), (22, 7), (16, 15), (15, 15)], fill=rgba(GLASS))
+    d.polygon([(15, 17), (16, 17), (22, 25), (9, 25)], fill=rgba(GLASS))
+    d.polygon([(11, 22), (20, 22), (22, 25), (9, 25)], fill=rgba(GOLD))
+    d.polygon([(13, 8), (18, 8), (16, 10), (15, 10)], fill=rgba(GOLD))
+    d.line((15, 11, 15, 21), fill=rgba(GOLD_DARK))
+    for y in (2, 27):
+        d.rectangle((4, y, 27, y + 2), fill=rgba(OUTLINE))
+        d.rectangle((5, y + 1, 26, y + 1), fill=rgba(WOOD_LIGHT))
+    return img
+
+
+def scroll_icon():
+    img, d = canvas32()
+    d.rectangle((7, 4, 24, 28), fill=rgba(OUTLINE))
+    d.rectangle((8, 5, 23, 27), fill=rgba(PAPER))
+    d.rectangle((22, 5, 23, 27), fill=rgba(PAPER_DARK))
+    for y in (9, 13, 17, 21):
+        d.line((11, y, 20 if y != 21 else 16, y), fill=rgba(INKLINE))
+    for y in (2, 26):  # the rolled ends
+        d.rectangle((4, y, 27, y + 3), fill=rgba(OUTLINE))
+        d.rectangle((5, y + 1, 26, y + 2), fill=rgba(WOOD_LIGHT))
+        d.rectangle((5, y + 1, 26, y + 1), fill=rgba(WOOD_HI))
+    return img
+
+
+def shield_icon():
+    img, d = canvas32()
+    pts = [(16, 2), (28, 6), (28, 16), (16, 30), (4, 16), (4, 6)]
+    d.polygon(pts, fill=rgba(OUTLINE))
+    d.polygon([(16, 4), (26, 7), (26, 15), (16, 27), (6, 15), (6, 7)], fill=rgba(BLUE))
+    d.polygon([(16, 4), (16, 27), (6, 15), (6, 7)], fill=rgba(BLUE_LIGHT))
+    d.polygon([(16, 4), (26, 7), (26, 15), (16, 27)], fill=rgba(BLUE))
+    d.polygon([(21, 14), (26, 15), (16, 27), (19, 21)], fill=rgba(BLUE_DARK))
+    for x, y in ((11, 14), (12, 15), (13, 16), (14, 17), (15, 16), (16, 15), (17, 14), (18, 13), (19, 12)):
+        d.point((x, y), fill=rgba(CREAM))
+        d.point((x, y + 1), fill=rgba(CREAM))
+    return img
+
+
+def ticket_icon():
+    img, d = canvas32()
+    d.rectangle((2, 8, 29, 24), fill=rgba(OUTLINE))
+    d.rectangle((3, 9, 28, 23), fill=rgba(GOLD))
+    d.rectangle((3, 9, 28, 10), fill=rgba(GOLD_HI))
+    d.rectangle((3, 22, 28, 23), fill=rgba(GOLD_DARK))
+    for cy in (16,):
+        d.ellipse((-3, cy - 4, 4, cy + 4), fill=(0, 0, 0, 0))
+        d.ellipse((27, cy - 4, 34, cy + 4), fill=(0, 0, 0, 0))
+    for y in range(10, 23, 3):
+        d.point((21, y), fill=rgba(OUTLINE))
+        d.point((21, y + 1), fill=rgba(OUTLINE))
+    d.polygon([(11, 12), (12, 15), (15, 15), (13, 17), (14, 20), (11, 18), (8, 20), (9, 17), (7, 15), (10, 15)], fill=rgba(PINK))
+    d.line((24, 13, 26, 13), fill=rgba(OUTLINE))
+    d.line((24, 16, 26, 16), fill=rgba(OUTLINE))
+    d.line((24, 19, 26, 19), fill=rgba(OUTLINE))
+    return img
+
+
+def calendar_icon():
+    img, d = canvas32()
+    d.rectangle((3, 5, 28, 29), fill=rgba(OUTLINE))
+    d.rectangle((4, 6, 27, 28), fill=rgba(PAPER))
+    d.rectangle((4, 6, 27, 12), fill=rgba(PINK))
+    d.rectangle((4, 6, 27, 7), fill=rgba((255, 160, 176)))
+    d.rectangle((4, 12, 27, 12), fill=rgba(PINK_DARK))
+    for x in (9, 21):
+        d.rectangle((x, 2, x + 1, 8), fill=rgba(OUTLINE))
+        d.rectangle((x, 3, x, 7), fill=rgba(CREAM))
+    for row in range(3):
+        for col in range(4):
+            x, y = 7 + col * 5, 15 + row * 4
+            d.rectangle((x, y, x + 2, y + 1), fill=rgba(INKLINE if (row, col) != (1, 2) else PINK))
+    return img
+
+
+def loaf_icon():
+    img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+    mascot = loaf(28)
+    img.paste(mascot, ((32 - mascot.width) // 2, 32 - mascot.height - 3), mascot)
+    return img
+
+
+def emoji_set():
+    """The icons Bread uploads as application emojis, by short name."""
+    return {
+        "trade": trade_icon(),
+        "vouched": vouched_badge(),
+        "gift": gift_icon(),
+        "search": search_icon(),
+        "loaf": loaf_icon(),
+        "star": star_icon(),
+        "hourglass": hourglass_icon(),
+        "scroll": scroll_icon(),
+        "shield": shield_icon(),
+        "ticket": ticket_icon(),
+        "calendar": calendar_icon(),
+    }
+
+
 # ---------------------------------------------------------------- scenes
 SCALE = 4
 
@@ -503,15 +678,13 @@ def make_bot_banner():
     save(img, "bread_bot_banner.png", SCALE)
 
 
-def make_icons():
-    save_icon(trade_icon(), "trade_icon.png")
-    save_icon(vouched_badge(), "vouched_badge.png")
-
-
-def save_icon(sprite, name):
-    big = sprite.resize((128, 128), Image.NEAREST)
-    big.save(OUT / name, optimize=True)
-    print(f"{name}: 128x128, {(OUT / name).stat().st_size // 1024} KB")
+def make_emoji():
+    folder = OUT / "emoji"
+    folder.mkdir(exist_ok=True)
+    for key, sprite in emoji_set().items():
+        path = folder / f"bread_{key}.png"
+        sprite.resize((128, 128), Image.NEAREST).save(path, optimize=True)
+        print(f"emoji/{path.name}: 128x128, {path.stat().st_size / 1024:.1f} KB")
 
 
 def main():
@@ -521,7 +694,7 @@ def main():
     slim_banner("trade_banner.png", "TRADE LISTING", "OFFER ~ REQUEST ~ TRADE", trade_icon())
     slim_banner("ticket_banner.png", "PRIVATE TICKET", "TRADE ~ VOUCH ~ DONE", vouched_badge())
     make_bot_banner()
-    make_icons()
+    make_emoji()
 
 
 if __name__ == "__main__":

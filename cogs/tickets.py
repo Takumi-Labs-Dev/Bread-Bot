@@ -323,7 +323,7 @@ class Tickets(commands.Cog):
                 lines.extend(
                     f"    [attachment] {a.url}"
                     for a in message.attachments
-                    if a.filename not in branding.DECORATION
+                    if a.filename not in branding.BANNERS
                 )
                 lines.extend(
                     f"    [embed] {e.title or e.description or 'embed'}"[:300] for e in message.embeds
@@ -498,7 +498,7 @@ class Tickets(commands.Cog):
                     ),
                     embed=await self.ticket_embed(ticket),
                     view=view,
-                    files=branding.message_files(
+                    files=branding.banner_files(
                         branding.TICKET_BANNER, await self.trades.custom_banner(guild.id)
                     ),
                     allowed_mentions=discord.AllowedMentions(

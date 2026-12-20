@@ -143,15 +143,18 @@ def build_trade_embed(
     poster: discord.abc.User | None,
     vouches: int,
     banner: str | None,
-    icons: bool = True,
 ) -> discord.Embed:
     """A trade post. banner is an image URL (the server's own, or attachment://...).
-    icons=False leaves out the thumbnail, for places that can't attach the icon files."""
+
+    The fields form a 3 x 2 grid so every column lines up:
+        Offering | Wants in return | Trader
+        Reputation | Expires | Listed
+    and the note, when there is one, spans the full width underneath."""
     status = trade["status"]
-    title = f"🍞 Trade #{trade['id']}" if trade["id"] else "🍞 Trade preview"
+    e = branding.emoji
     embed = discord.Embed(
-        title=title,
-        description=f"**{STATUS_LABELS.get(status, status)}** · {STATUS_BLURBS.get(status, '')}\n\u200b",
+        title=f"Trade #{trade['id']}" if trade["id"] else "Trade preview",
+        description=f"**{STATUS_LABELS.get(status, status)}** · {STATUS_BLURBS.get(status, '')}",
         color=STATUS_COLORS.get(status, EMBED_COLOR),
         timestamp=datetime.fromtimestamp(trade["created_at"], tz=timezone.utc),
     )
@@ -159,25 +162,24 @@ def build_trade_embed(
         embed.set_author(name=f"{poster.display_name} is trading", icon_url=poster.display_avatar.url)
     offer = sorted((i for i in items if i["side"] == "OFFER"), key=lambda i: i["position"])
     request = sorted((i for i in items if i["side"] == "REQUEST"), key=lambda i: i["position"])
-    embed.add_field(name="🎁 Offering", value=format_items(offer), inline=True)
-    embed.add_field(name="🔎 Wants in return", value=format_items(request), inline=True)
-    if trade["note"]:
-        embed.add_field(
-            name="📝 Note",
-            value=quote(discord.utils.escape_mentions(trade["note"])),
-            inline=False,
-        )
-    embed.add_field(name="👤 Trader", value=f"<@{trade['poster_id']}>", inline=True)
+    embed.add_field(name=f"{e('gift')} Offering", value=format_items(offer), inline=True)
+    embed.add_field(name=f"{e('search')} Wants in return", value=format_items(request), inline=True)
+    embed.add_field(name=f"{e('loaf')} Trader", value=f"<@{trade['poster_id']}>", inline=True)
     embed.add_field(
-        name="⭐ Reputation",
+        name=f"{e('star')} Reputation",
         value=f"{vouches} vouch{'' if vouches == 1 else 'es'}",
         inline=True,
     )
-    embed.add_field(name="⏳ Expires", value=f"<t:{trade['expires_at']}:R>", inline=True)
+    embed.add_field(name=f"{e('hourglass')} Expires", value=f"<t:{trade['expires_at']}:R>", inline=True)
+    embed.add_field(name=f"{e('calendar')} Listed", value=f"<t:{trade['created_at']}:d>", inline=True)
+    if trade["note"]:
+        embed.add_field(
+            name=f"{e('scroll')} Note",
+            value=quote(discord.utils.escape_mentions(trade["note"])),
+            inline=False,
+        )
     if banner:
         embed.set_image(url=banner)
-    if icons:
-        embed.set_thumbnail(url=branding.icon_ref(status))
     embed.set_footer(text=f"{branding.FOOTER} · Trade #{trade['id']}" if trade["id"] else branding.FOOTER)
     return embed
 
@@ -530,7 +532,7 @@ class TradeBuilder(discord.ui.View):
             for n, i in enumerate(self.items[side])
         ]
         return build_trade_embed(
-            trade, rows, poster=self.user, vouches=vouches, banner=banner, icons=False
+            trade, rows, poster=self.user, vouches=vouches, banner=banner
         )
 
     def _lines(self, side: str) -> str:
@@ -916,7 +918,7 @@ class Trades(commands.Cog):
             message = await channel.send(
                 embed=embed,
                 view=view,
-                files=branding.message_files(
+                files=branding.banner_files(
                     branding.TRADE_BANNER, await self.custom_banner(builder.guild_id)
                 ),
             )

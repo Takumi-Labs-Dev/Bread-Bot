@@ -3,6 +3,7 @@
 The banners live in assets/ and are attached to the message that uses them, then shown
 through an ``attachment://`` link. They are attached once, when the message is sent:
 editing the message later keeps the attachment, so refreshing a post stays cheap.
+Only a banner a message actually shows is attached, so nothing stray appears above the embed.
 A server can override all of them with one image URL (``/setup banner``).
 """
 
@@ -15,12 +16,7 @@ ASSET_DIR = Path(__file__).resolve().parent / "assets"
 PANEL_BANNER = "panel_banner.png"
 TRADE_BANNER = "trade_banner.png"
 TICKET_BANNER = "ticket_banner.png"
-TRADE_ICON = "trade_icon.png"
-VOUCHED_BADGE = "vouched_badge.png"
 BANNERS = (PANEL_BANNER, TRADE_BANNER, TICKET_BANNER)
-ICONS = (TRADE_ICON, VOUCHED_BADGE)
-# Everything Bread attaches that is decoration, not conversation (kept out of transcripts).
-DECORATION = BANNERS + ICONS
 
 COLOR = discord.Color(0xD9A05B)  # warm crust
 FOOTER = "🍞 Bread"
@@ -41,12 +37,43 @@ def banner_files(name: str, custom_url: str | None = None) -> list[discord.File]
     return [] if custom_url else [banner_file(name)]
 
 
-def icon_ref(status: str) -> str:
-    """The thumbnail for a trade post: the vouched badge once it is completed."""
-    return f"attachment://{VOUCHED_BADGE if status == 'COMPLETED' else TRADE_ICON}"
+# -- emoji. Bread draws its own pixel emoji (assets/emoji) and uploads them to the bot's
+# *application emojis* at startup. Those work in every server, with no permission and nothing
+# for server owners to install. If the upload fails, the plain Unicode emoji below are used.
+
+EMOJI_DIR = ASSET_DIR / "emoji"
+EMOJI_PREFIX = "bread_"
+FALLBACK_EMOJI = {
+    "trade": "🔄",
+    "vouched": "✅",
+    "gift": "🎁",
+    "search": "🔎",
+    "loaf": "🍞",
+    "star": "⭐",
+    "hourglass": "⏳",
+    "scroll": "📋",
+    "shield": "🛡️",
+    "ticket": "🎫",
+    "calendar": "📅",
+}
+_custom_emoji: dict[str, str] = {}
 
 
-def message_files(name: str, custom_url: str | None = None) -> list[discord.File]:
-    """Files for a trade post, ticket or DM: the banner (unless the server has its own)
-    plus both icons, so a later edit can switch the thumbnail without re-uploading."""
-    return banner_files(name, custom_url) + [banner_file(icon) for icon in ICONS]
+def emoji(key: str) -> str:
+    """Text for an emoji: Bread's custom one if it was uploaded, else a Unicode stand-in."""
+    return _custom_emoji.get(key) or FALLBACK_EMOJI[key]
+
+
+def use_custom_emoji(mapping: dict[str, str]) -> None:
+    """Replace the custom emoji in use. Called at startup with what was uploaded."""
+    _custom_emoji.clear()
+    _custom_emoji.update(mapping)
+
+
+def emoji_files() -> dict[str, Path]:
+    """Short name -> image file, for every emoji Bread ships."""
+    return {
+        key: EMOJI_DIR / f"{EMOJI_PREFIX}{key}.png"
+        for key in FALLBACK_EMOJI
+        if (EMOJI_DIR / f"{EMOJI_PREFIX}{key}.png").is_file()
+    }

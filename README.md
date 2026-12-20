@@ -22,8 +22,10 @@ vouch for each other. Built with Python 3.12, discord.py 2.x, aiosqlite and SQLi
 - Posts, the panel and ticket buttons keep working after a restart.
 - **Works in any number of servers.** The token is the only setting. Each server's channels
   are stored by ID, so renaming or moving them changes nothing.
-- **Pixel-art look.** A cozy bakery theme. Trade posts carry a trade-coin icon, and switch to a
-  "vouched" rosette once the trade completes. Both icons are also ready to upload as server emojis.
+- **Pixel-art look.** A cozy bakery theme with its own pixel emoji (a gift, magnifier, star,
+  hourglass, shield and more). At startup Bread uploads them to the bot's *application emojis*,
+  which work in every server with nothing for server owners to install. If that fails, plain
+  Unicode emoji are used instead.
 - **Embeds with banners.** The panel, every trade post and every ticket have their own banner
   (pixel art drawn by `tools/make_assets.py`). `/setup banner` swaps in your own image.
 
@@ -194,7 +196,7 @@ cogs/trades.py    the builder and trade posts
 cogs/tickets.py   tickets, vouching, cancel/resolve/close
 cogs/profiles.py  profiles and leaderboard
 cogs/extras.py    search, wishlists, reports, bans, stats, expiry
-assets/           the panel, trade and ticket banners and the trade and vouched icons (sent
-                  with the messages), plus the avatar and bot banner for the Developer Portal
+assets/           the panel, trade and ticket banners (sent with the messages), the avatar and
+                  bot banner for the Developer Portal, and emoji/ (the pixel emoji set)
 tools/make_assets.py   redraws everything in assets/ (needs only Pillow)
 ```
