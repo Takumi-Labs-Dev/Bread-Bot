@@ -36,6 +36,12 @@ COGS = (
 )
 
 
+def is_expired_interaction(error: Exception) -> bool:
+    """True for Discord's 'Unknown interaction' (10062): the 3 second window had passed."""
+    original = getattr(error, "original", error)
+    return isinstance(original, discord.NotFound) and original.code == 10062
+
+
 class Bread(commands.Bot):
     def __init__(self, config: config_module.Config) -> None:
         intents = discord.Intents.default()
@@ -154,6 +160,13 @@ class Bread(commands.Bot):
             message = f"Slow down a bit. Try again in {error.retry_after:.0f}s."
         elif isinstance(error, app_commands.CheckFailure):
             message = "You don't have permission to use this."
+        elif is_expired_interaction(error):
+            # Nobody is left to answer: Discord closed the command before Bread replied.
+            log.warning(
+                "A command expired before Bread could answer (Discord error 10062). "
+                "Bread has 3 seconds to respond, so the host's connection or CPU was too slow."
+            )
+            return
         else:
             log.error("Unhandled app command error", exc_info=error)
             message = "Something went wrong. Please try again in a moment."
