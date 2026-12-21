@@ -350,7 +350,7 @@ class Extras(commands.Cog):
             text += "\n*Stop these with `/wishlist remove`.*"
             try:
                 # A File can only be sent once, so each DM gets its own copy of the banner.
-                files = branding.message_files(branding.TRADE_BANNER, custom_banner) if embed else []
+                files = branding.banner_files(branding.TRADE_BANNER, custom_banner) if embed else []
                 await member.send(
                     text,
                     embed=embed,

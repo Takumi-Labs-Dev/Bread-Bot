@@ -57,8 +57,20 @@ def forbidden() -> discord.Forbidden:
 # ---------------------------------------------------------------- messages and channels
 
 
-def check_attachment_refs(embeds, attached) -> None:
-    """An embed image of attachment://name only shows if that file is on the message."""
+def check_attachment_refs(embeds, attached, *, sending: bool = False) -> None:
+    """An embed image of attachment://name only shows if that file is on the message.
+    And when sending, every file must be shown by some embed: Discord displays a file that
+    no embed uses as a loose picture above the message."""
+    if sending:
+        shown = {
+            part.url[len("attachment://"):]
+            for embed in embeds if embed is not None
+            for part in (embed.image, embed.thumbnail)
+            if part and part.url and part.url.startswith("attachment://")
+        }
+        stray = set(attached) - shown
+        if stray:
+            raise AssertionError(f"attached but not shown in any embed (would float above it): {sorted(stray)}")
     for embed in embeds:
         if embed is None:
             continue
@@ -162,7 +174,7 @@ def make_text_channel(world, channel_id: int, name: str) -> MagicMock:
             raise not_found()
         world.events.append(f"send:{name}")
         await asyncio.sleep(0)
-        check_attachment_refs([embed], {f.filename for f in files})
+        check_attachment_refs([embed], {f.filename for f in files}, sending=bool(files))
         message = FakeMessage(world, channel, content, embed, view, file, allowed_mentions, files)
         channel.messages.append(message)
         world.sent.append(message)

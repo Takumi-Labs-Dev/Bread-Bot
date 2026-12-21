@@ -706,37 +706,40 @@ class Admin(commands.Cog):
     # -- the panel
 
     def panel_embed(self, guild: discord.Guild, settings: GuildSettings, banner: str | None):
+        """The Create Trade panel: an intro, the four steps full width, then three equal columns."""
+        e = branding.emoji
         embed = discord.Embed(
-            title="🍞 Bread Trading Hub",
+            title="Bread Trading Hub",
             description=(
-                "Swap items safely with other members. Every trade happens in a "
-                "**private ticket**, and every trader builds a **reputation**.\n\u200b"
+                "Swap items safely with other members.\n"
+                "Every trade happens in a **private ticket**, and every trader builds a **reputation**."
             ),
             color=EMBED_COLOR,
         )
         embed.add_field(
-            name="📋 How it works",
+            name=f"{e('trade')} How it works",
             value=(
-                "**1 ·** Press **Create Trade** and pick what you offer and what you want.\n"
-                f"**2 ·** Your listing appears in <#{settings.trade_channel_id}>.\n"
-                "**3 ·** Someone presses **Accept** and a private ticket opens.\n"
-                "**4 ·** Make the exchange, then **vouch** for each other."
+                "**1.** Press **Create Trade** and fill it in\n"
+                f"**2.** Your listing appears in <#{settings.trade_channel_id}>\n"
+                "**3.** Someone accepts and a private ticket opens\n"
+                "**4.** Make the exchange, then **vouch** for each other"
             ),
             inline=False,
         )
+        # Three columns with three short lines each, so they stay level.
         embed.add_field(
-            name="🛡️ Stay safe",
-            value="Trade only inside your ticket.\nPress **Call Staff** if anything feels off.",
+            name=f"{e('shield')} Stay safe",
+            value="Trade in tickets only\nCall Staff if unsure\nNever trade in DMs",
             inline=True,
         )
         embed.add_field(
-            name="📜 Limits",
-            value="5 active listings each\nListings last 7 days",
+            name=f"{e('calendar')} Limits",
+            value="5 listings each\nLast 7 days\n2 minutes between posts",
             inline=True,
         )
         embed.add_field(
-            name="⭐ Reputation",
-            value="Check anyone with `/profile`\nSee the best with `/leaderboard`",
+            name=f"{e('star')} Reputation",
+            value="`/profile`\n`/leaderboard`\n`/search`",
             inline=True,
         )
         embed.set_image(url=branding.banner_ref(branding.PANEL_BANNER, banner))

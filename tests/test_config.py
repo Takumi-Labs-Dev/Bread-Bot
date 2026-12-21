@@ -104,6 +104,68 @@ class ExpiredInteraction(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bot_module.is_expired_interaction(RuntimeError("x")))
 
 
+class CustomEmoji(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        import branding
+
+        self.branding = branding
+        self.addCleanup(branding.use_custom_emoji, {})
+
+    def fake_bot(self, existing, fail=False):
+        bot = bot_module.Bread(config.Config(discord_token="t"))
+        created = []
+
+        async def fetch():
+            if fail:
+                raise discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom")
+            return [SimpleNamespace(name=n, __str__=None) for n in existing]
+
+        async def create(*, name, image):
+            created.append(name)
+            return f"<:{name}:{len(created)}>"
+
+        bot.fetch_application_emojis = fetch
+        bot.create_application_emoji = create
+        return bot, created
+
+    async def test_missing_emoji_are_uploaded_and_used(self) -> None:
+        bot, created = self.fake_bot([])
+        await bot.sync_emoji()
+        self.assertEqual(len(created), len(self.branding.emoji_files()))
+        self.assertTrue(self.branding.emoji("gift").startswith("<:bread_gift:"))
+
+    async def test_emoji_that_already_exist_are_reused_not_uploaded_again(self) -> None:
+        class Existing:
+            def __init__(self, name):
+                self.name = name
+
+            def __str__(self):
+                return f"<:{self.name}:99>"
+
+        bot, created = self.fake_bot([])
+        names = [f"bread_{k}" for k in self.branding.emoji_files()]
+
+        async def fetch():
+            return [Existing(n) for n in names]
+
+        bot.fetch_application_emojis = fetch
+        await bot.sync_emoji()
+        self.assertEqual(created, [])
+        self.assertEqual(self.branding.emoji("star"), "<:bread_star:99>")
+
+    async def test_if_the_upload_fails_plain_emoji_are_used(self) -> None:
+        bot, _ = self.fake_bot([], fail=True)
+        await bot.sync_emoji()
+        self.assertEqual(self.branding.emoji("gift"), "🎁")
+
+    def test_every_emoji_has_an_image_a_fallback_and_a_valid_name(self) -> None:
+        files = self.branding.emoji_files()
+        self.assertEqual(set(files), set(self.branding.FALLBACK_EMOJI))
+        for key, path in files.items():
+            self.assertLess(path.stat().st_size, 256_000, key)
+            self.assertRegex(f"bread_{key}", r"^[A-Za-z0-9_]{2,32}$")
+
+
 class BotSettings(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
